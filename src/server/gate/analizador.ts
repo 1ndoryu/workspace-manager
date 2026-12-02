@@ -22,8 +22,8 @@
 import { join } from 'node:path';
 import { huellaArbol, huellaSinCambios } from './arbol/huella.js';
 import { compartirVuelo } from './vuelo.js';
-import { enCola } from './colaRemota.js';
-import { flushSirve, huellaGit, marcarFlush } from './flushReciente.js';
+import { enCola } from './cola/colaRemota.js';
+import { flushSirve, huellaGit, marcarFlush } from './cola/flushReciente.js';
 import type { AnalisisSentinel, Proyecto } from '../../shared/types.js';
 import {
   analisisFresco,
