@@ -62,16 +62,23 @@ function targetViejo(d, nombre, horas = 5) {
   return t;
 }
 
-/* Corrida con el proceso `true` como build: nunca llega a compilar, solo interesa el preflight. */
+/* Corrida con el proceso `true` como build: nunca llega a compilar, solo interesa el preflight.
+ * [por que `exec 9>&-` y sin CM_HEAVY_HELD] La suite corre dentro de `cm-heavy` (todo en la 89 va
+ * bajo el candado): el hijo hereda su `CM_HEAVY_HELD=1` y el descriptor 9 sobre el candado real, y
+ * el guion se cree anidado, hace `exec true` y sale 0. Se cierra el 9 y se quita la marca para que
+ * el guion mida su propio candado de mentira; sin esto la prueba depende de cómo se lanzó. */
+const SIN_ANIDAMIENTO = 'exec 9>&-; ';
 function correr(d, extra = {}) {
-  return execFileSync('bash', [d.guion, 'true'], {
+  const env = { ...process.env, ...extra };
+  delete env.CM_HEAVY_HELD;
+  return execFileSync('bash', ['-c', `${SIN_ANIDAMIENTO}exec bash "$1" true`, 'bash', d.guion], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: 60_000,
     // MIN_DISCO_GB altísimo: el guion siempre acaba en 75, así se mide el preflight entero (que es
     // donde vive la poda). `systemd-run` no se ejecuta nunca, así que la caja vale para esto.
     env: {
-      ...process.env,
+      ...env,
       CM_HEAVY_LOCK: d.lock,
       CM_TARGET_BASE: d.target,
       CM_HEAVY_MIN_MB: '0',
