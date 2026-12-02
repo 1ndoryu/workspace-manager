@@ -9,7 +9,7 @@ import { esquemaGate, reglasGate } from '../../gate/herramientas/proveedor.js';
 import { tiposDeGate } from '../../../shared/gate/proveedores.js';
 import { correrSincronizacion } from '../../gate/sincronizacion.js';
 import { analizarDesdeHead, analizarParaGate, analizarProyecto, analizarTodo, analisisVigentes, analisisVigentePara, esElegible } from '../../gate/analizador.js';
-import { compararHallazgos } from '../../gate/hallazgos/comparacion.js';
+import { archivosTocados, compararHallazgos, marcarEnTocados } from '../../gate/hallazgos/comparacion.js';
 import { auditarProyecto, auditarTodo, auditoriaVigentePara, auditoriasVigentes } from '../../gate/vulnerabilidades/vulnerabilidades.js';
 import type { AnalisisSentinel, AnalisisVulnerabilidades, HallazgoSentinel } from '../../../shared/types.js';
 
@@ -179,7 +179,9 @@ export async function analizarTodoWorkspace(c: Contexto): Promise<void> {
  * [por que] Un análisis en error no se devuelve como «sin nuevos»: sería un falso verde. */
 export async function comparar(c: Contexto): Promise<void> {
   if (!soloMetodo(c, 'POST')) return;
-  const body = (await leerBody(c.req)) as { clave?: unknown; base?: unknown; forzar?: unknown; local?: unknown };
+  /* `baseHead`: HEAD contra el que se calculan los archivos tocados (la base de la tarea pudo
+   * fijarse antes de commits intermedios). Sin él, HEAD. */
+  const body = (await leerBody(c.req)) as { clave?: unknown; base?: unknown; forzar?: unknown; local?: unknown; baseHead?: unknown };
   const clave = campoStr(body, 'clave', '');
   const base = body.base;
   const formaValida =
@@ -203,13 +205,21 @@ export async function comparar(c: Contexto): Promise<void> {
     json(c.res, 502, { error: 'El análisis falló; no se puede comparar', clave, detalle: analisis.error });
     return;
   }
-  const { nuevos, resueltos } = compararHallazgos(base as HallazgoSentinel[], analisis.hallazgos);
+  const comparado = compararHallazgos(base as HallazgoSentinel[], analisis.hallazgos);
+  /* Deuda heredada en los archivos tocados [F5]: el cierre fallaba con «0 nuevos» aunque el
+   * cambio hubiera ampliado un archivo con hallazgos viejos. La emergencia `--local` también lo
+   * calcula: git está en el portátil igual. */
+  const baseHead = typeof body.baseHead === 'string' && /^[0-9a-f]{7,40}$/.test(body.baseHead) ? body.baseHead : null;
+  const tocados = await archivosTocados(proyecto.ruta, baseHead);
+  const { nuevos, resueltos, enArchivosTocados } = marcarEnTocados(comparado, base as HallazgoSentinel[], tocados);
   json(c.res, 200, {
     clave,
     analizadoEn: analisis.analizadoEn,
     total: analisis.hallazgos.length,
     resueltos,
     nuevos,
+    enArchivosTocados,
+    tocados: tocados === null ? null : [...tocados],
   });
 }
 

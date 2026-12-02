@@ -1,9 +1,16 @@
 /* Tests del mando gate/comandos (10AA-2 F9.4-F9.5): parsers puros, sin backend. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
-import { parsearArgsGate, rutaSnapshot, leerComandos, formatearNuevos, decidirAutogate, colaSalida, lineasAutogate, correrAutogate, ordenSubmodulosReplica, RAIZ } from './gate.mjs';
+import { raizTemporales } from '../../shared/rutas.mjs';
+import { BIN_GIT } from '../../shared/binarios.mjs';
+import {
+  parsearArgsGate, rutaSnapshot, leerComandos, formatearNuevos, decidirAutogate, colaSalida,
+  lineasAutogate, correrAutogate, ordenSubmodulosReplica, RAIZ,
+  avisosBase, escribirSelloCierre, borrarSelloCierre, huellaArbolCli, leerSello, rutaBaseCierre, rutaSello,
+} from './gate.mjs';
 import { emergenciaLocal } from '../../shared/vps.mjs';
 
 /* [por que] Con taller, el mando manda el análisis allí. Sin taller degrada a este equipo con
@@ -132,4 +139,96 @@ test('ordenSubmodulosReplica ignora lo que no puede verificar y no inventa orden
   // Un sourcePath con metacaracteres de shell no se interpola jamás.
   const inyectado = ordenSubmodulosReplica('/srv/p', { tools: { x: { sourcePath: "tools/x'; rm -rf /", commit: 'c'.repeat(40) } } });
   assert.equal(inyectado, null);
+});
+
+/* --- Base por tarea y sello de cierre (F4/F5) ------------------------------------------- */
+
+/* [por que] AGENTS §0.2: los temporales van a la raíz de temporales, nunca a %TEMP%. */
+function mkTemp() {
+  const base = join(raizTemporales(), 'gate-tests');
+  mkdirSync(base, { recursive: true });
+  return mkdtempSync(join(base, 'd-'));
+}
+
+const gitEn = (dir, ...args) => execFileSync(BIN_GIT, ['-C', dir, ...args], { stdio: 'pipe', timeout: 20_000 });
+
+/* [por que] Dos agentes sobre el mismo repo compartían una sola base: el segundo `--inicio` pisaba
+ * la del primero. Con `--tarea` cada uno tiene la suya; sin ella se conserva el fichero del proyecto. */
+test('rutaSnapshot separa la base de cada tarea y mantiene la del proyecto', () => {
+  assert.equal(rutaSnapshot('app', RAIZ, '20AA-1'), join(RAIZ, 'data', 'gate-inicio', 'app--20AA-1.json'));
+  assert.equal(rutaSnapshot('app', RAIZ, null), rutaSnapshot('app', RAIZ));
+});
+
+test('avisosBase: bloquea a partir de 7 días y solo avisa desde 48 h', () => {
+  const ahora = Date.parse('2026-12-02T12:00:00Z');
+  const base = (creadoEn, rama = 'main') => ({ clave: 'app', creadoEn, rama });
+  assert.deepEqual(avisosBase(base('2026-12-02T11:00:00Z'), { rama: 'main' }, ahora), { graves: [], leves: [] });
+  assert.equal(avisosBase(base('2026-11-29T12:00:00Z'), { rama: 'main' }, ahora).leves.length, 1);
+  // Justo en el límite no es «más de 48 h»: no avisa.
+  assert.deepEqual(avisosBase(base('2026-11-30T12:00:00Z'), { rama: 'main' }, ahora).leves, []);
+  assert.match(avisosBase(base('2026-11-20T12:00:00Z'), { rama: 'main' }, ahora).graves[0], /días; ejecuta de nuevo/);
+  // Otra rama: aviso, no bloqueo (una base de un día sigue sirviendo para ver lo nuevo).
+  const otra = avisosBase(base('2026-12-02T11:00:00Z', 'rama-vieja'), { rama: 'main' }, ahora);
+  assert.deepEqual(otra.graves, []);
+  assert.match(otra.leves[0], /rama 'rama-vieja'/);
+  // Sin fecha legible no se inventa una antigüedad: cuenta como grave.
+  assert.equal(avisosBase(base('no-es-fecha'), null, ahora).graves.length, 1);
+});
+
+/* [por que] Un `--cierre` sin `--tarea` sobre una base hecha con `--tarea` no debe morir por
+ * «sin línea base»; y al revés, el cierre avisa de que compara contra la del proyecto. */
+test('rutaBaseCierre usa la de la tarea y cae a la del proyecto diciéndolo', () => {
+  const dir = mkTemp();
+  try {
+    const propias = join(dir, 'data', 'gate-inicio');
+    mkdirSync(propias, { recursive: true });
+    writeFileSync(join(propias, 'app--T1.json'), '{}');
+    assert.deepEqual(rutaBaseCierre('app', 'T1', dir), { ruta: join(propias, 'app--T1.json'), deTarea: true });
+    assert.deepEqual(rutaBaseCierre('app', 'T2', dir), { ruta: join(propias, 'app--T2.json'), deTarea: false });
+    writeFileSync(join(propias, 'app.json'), '{}');
+    assert.deepEqual(rutaBaseCierre('app', 'T2', dir), { ruta: join(propias, 'app.json'), deTarea: false });
+    assert.deepEqual(rutaBaseCierre('app', null, dir), { ruta: join(propias, 'app.json'), deTarea: false });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/* [por que] El sello es lo que impide que `Arranque cierre` dé por buena una tarea cuyo gate
+ * nunca corrió en verde: se escribe al pasar, y un árbol distinto ya no lo respalda. */
+test('sello de cierre: se escribe, se lee y se borra por tarea', () => {
+  const dir = mkTemp();
+  try {
+    escribirSelloCierre('app', null, { creadoEn: 'x' }, null, dir);
+    assert.equal(leerSello('app', null, dir).clave, 'app');
+    assert.equal(rutaSello('app', 'T1', dir), join(dir, 'data', 'gate-cierre', 'app--T1.json'));
+    escribirSelloCierre('app', 'T1', { creadoEn: 'y' }, null, dir);
+    assert.equal(leerSello('app', 'T1', dir).baseCreadaEn, 'y');
+    borrarSelloCierre('app', 'T1', dir);
+    assert.equal(leerSello('app', 'T1', dir), null);
+    assert.equal(leerSello('app', null, dir).clave, 'app');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/* [por que] La huella describe el árbol que el gate vio. Un cambio de contenido tiene que cambiarla;
+ * si no, el cierre aceptaría un sello de un árbol que ya no es el que se midió. */
+test('huellaArbolCli cambia cuando cambia un archivo y falla fuera de un repo', () => {
+  const dir = mkTemp();
+  try {
+    assert.equal(huellaArbolCli(dir), null);
+    gitEn(dir, 'init', '--quiet');
+    gitEn(dir, 'config', 'user.email', 't@t');
+    gitEn(dir, 'config', 'user.name', 't');
+    writeFileSync(join(dir, 'a.txt'), 'uno');
+    gitEn(dir, 'add', 'a.txt');
+    gitEn(dir, 'commit', '--quiet', '-m', 'base');
+    const limpia = huellaArbolCli(dir);
+    assert.ok(limpia);
+    assert.equal(huellaArbolCli(dir), limpia);
+    writeFileSync(join(dir, 'a.txt'), 'dos cambios');
+    assert.notEqual(huellaArbolCli(dir), limpia);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

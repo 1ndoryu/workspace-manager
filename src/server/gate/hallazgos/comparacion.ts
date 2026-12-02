@@ -4,12 +4,36 @@
  * el I/O (snapshot en disco, análisis) vive en la ruta y en el CLI. */
 import { dirname } from 'node:path';
 import type { HallazgoSentinel } from '../../../shared/types.js';
+import type { PuertoGit } from '../../scanner/puertoGit.js';
+import { PUERTO_GIT } from '../../scanner/git.js';
 
 export interface ResultadoComparacion {
   /* Hallazgos actuales que no estaban en la base: los que cuenta el cierre. */
   nuevos: HallazgoSentinel[];
   /* Entradas de la base que ya no aparecen: informativo, no bloquea. */
   resueltos: number;
+  /* Hallazgos que ya estaban en la base pero viven en un archivo que este cambio tocó.
+   * [por que] El cierre solo miraba lo nuevo, así que tocar un archivo con deuda vieja
+   * pasaba en verde: «arreglé esto» con tres hallazgos heredados en el mismo fichero. */
+  enArchivosTocados: HallazgoSentinel[];
+}
+
+/* Archivos tocados por el cambio: cambiados frente a la base de la tarea (o HEAD) más los
+ * sin seguimiento. Rutas relativas a la raíz del proyecto, con `/`. null si git falla:
+ * entonces no se puede decir nada del alcance y no se bloquea por esto. */
+export async function archivosTocados(
+  ruta: string,
+  baseHead: string | null = null,
+  puerto: PuertoGit = PUERTO_GIT,
+): Promise<Set<string> | null> {
+  const desde = baseHead ?? 'HEAD';
+  const [cambiados, nuevos] = await Promise.all([
+    puerto.gitAsync(ruta, ['diff', '--name-only', desde, '-z']),
+    puerto.gitAsync(ruta, ['ls-files', '--others', '--exclude-standard', '-z']),
+  ]);
+  if (cambiados === null || nuevos === null) return null;
+  const lista = [...cambiados.split('\0'), ...nuevos.split('\0')].filter((x) => x !== '');
+  return new Set(lista.map((x) => x.replace(/\\/g, '/')));
 }
 
 /* Clave sin número de línea. [por que] Editar código desplaza las líneas de
@@ -86,5 +110,19 @@ export function compararHallazgos(
 
   let resueltos = 0;
   for (const lista of pendientes.values()) resueltos += lista.length;
-  return { nuevos, resueltos };
+  return { nuevos, resueltos, enArchivosTocados: [] };
+}
+
+/* Añade la deuda heredada que vive en los archivos tocados. [por que se hace aparte de
+ * `compararHallazgos`] La comparación es pura y no sabe de git; el alcance es de la ruta, que sí.
+ * `tocados === null` (git falló) deja la lista vacía: no se inventa un bloqueo sin evidencia. */
+export function marcarEnTocados(
+  resultado: ResultadoComparacion,
+  base: readonly HallazgoSentinel[],
+  tocados: Set<string> | null,
+): ResultadoComparacion {
+  if (tocados === null || tocados.size === 0) return resultado;
+  const yaNuevos = new Set(resultado.nuevos.map(claveHallazgo));
+  const enArchivosTocados = base.filter((h) => tocados.has(h.archivo.replace(/\\/g, '/')) && !yaNuevos.has(claveHallazgo(h)));
+  return { ...resultado, enArchivosTocados };
 }

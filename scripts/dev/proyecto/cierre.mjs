@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import net from 'node:net';
-import { RAIZ, formatearNuevos, pedir, rutaSnapshot } from './gate.mjs';
+import { RAIZ, formatearNuevos, huellaArbolCli, leerSello, pedir, rutaBaseCierre } from './gate.mjs';
 import { avisoTaller } from '../taller/taller-aviso.mjs';
 import { rutaConfigPrivada } from '../../shared/rutas.mjs';
 import { BIN_GIT } from '../../shared/binarios.mjs';
@@ -212,26 +212,47 @@ export async function comprobarProcesos(puertos = [], aceptados = null, entrada 
   );
 }
 
-/* Compara los hallazgos actuales con el snapshot de `gate --inicio`. */
-export async function comprobarGate(id) {
-  const ruta = rutaSnapshot(id);
-  if (!existsSync(ruta)) {
-    return fallo('gate-cierre', 'sin línea base de esta tarea', `Arranque gate "${id}" --inicio, al empezar`);
+/* Compara los hallazgos actuales con el snapshot de `gate --inicio` (el de la tarea si se pidió
+ * `--tarea`, si no el del proyecto). Bloquea por hallazgos nuevos Y por los heredados en archivos
+ * que el cambio tocó (F5). */
+export async function comprobarGate(id, tarea = undefined, raiz = RAIZ) {
+  const elegida = rutaBaseCierre(id, tarea, raiz);
+  if (!existsSync(elegida.ruta)) {
+    return fallo('gate-cierre', 'sin línea base de esta tarea', `Arranque gate "${id}" --inicio${tarea ? ` --tarea ${tarea}` : ''}, al empezar`);
   }
   try {
-    const base = JSON.parse(readFileSync(ruta, 'utf8'));
-    const r = await pedir('POST', '/api/gate/comparar', { clave: id, base: base.hallazgos });
-    if (r.nuevos.length === 0) return ok('gate-cierre', `0 nuevos, ${r.resueltos} resueltos`);
-    return fallo(
-      'gate-cierre',
-      `${r.nuevos.length} hallazgos nuevos`,
-      'corrígelos en los archivos que tocaste (AGENTS §6)',
-      formatearNuevos(r.nuevos),
-    );
+    const base = JSON.parse(readFileSync(elegida.ruta, 'utf8'));
+    const r = await pedir('POST', '/api/gate/comparar', {
+      clave: id,
+      base: base.hallazgos,
+      baseHead: base.head ?? undefined,
+    });
+    const enTocados = r.enArchivosTocados ?? [];
+    if (r.nuevos.length === 0 && enTocados.length === 0) return ok('gate-cierre', `0 nuevos, ${r.resueltos} resueltos`);
+    const lineas = [...formatearNuevos(r.nuevos), ...formatearNuevos(enTocados)];
+    const detalle = `${r.nuevos.length} hallazgos nuevos, ${enTocados.length} heredados en archivos tocados`;
+    return fallo('gate-cierre', detalle, 'corrígelos en los archivos que tocaste (AGENTS §7)', lineas);
   } catch (e) {
     if (/no usa sentinel/.test(e?.message ?? '')) return omitida('gate-cierre', 'proyecto sin sentinel');
     return fallo('gate-cierre', e?.message ?? String(e), 'arranca el tablero: Arranque up "<id del manager>"');
   }
+}
+
+/* Sello del autogate en verde [F5]. Un proyecto con `comandos.gate` tiene que haber pasado
+ * `gate --cierre` sobre ESTE árbol: el cierre comprobaba los hallazgos pero no que el gate del
+ * proyecto (sus tests, tsc, build) hubiera corrido, así que se cerraban tareas con el autogate
+ * roto. El sello lleva la huella del árbol: si algo cambió después, no vale. */
+export function comprobarSello(id, entrada, ruta, tarea = undefined, raiz = RAIZ) {
+  if (!entrada?.comandos?.gate) return omitida('autogate-cierre', 'sin comandos.gate en registro.json');
+  const sello = leerSello(id, tarea, raiz) ?? leerSello(id, null, raiz);
+  if (!sello) {
+    return fallo('autogate-cierre', 'sin sello de gate en verde', `Arranque gate "${id}" --cierre${tarea ? ` --tarea ${tarea}` : ''}`);
+  }
+  const ahora = huellaArbolCli(ruta);
+  if (!ahora || sello.huella !== ahora) {
+    return fallo('autogate-cierre', 'el árbol cambió después del gate en verde', `repítelo: Arranque gate "${id}" --cierre${tarea ? ` --tarea ${tarea}` : ''}`);
+  }
+  return ok('autogate-cierre', `gate en verde sobre este árbol (${sello.selladoEn})`);
 }
 
 export async function cierre(argv, raiz = RAIZ) {
@@ -270,7 +291,8 @@ export async function cierre(argv, raiz = RAIZ) {
     }
     checks.push(comprobarRoadmap(ruta, tarea));
     checks.push(await comprobarProcesos(entrada.puertos, entrada.procesosAceptados, entrada));
-    checks.push(await comprobarGate(id));
+    checks.push(await comprobarGate(id, tarea, raiz));
+    checks.push(comprobarSello(id, entrada, ruta, tarea, raiz));
 
     for (const c of checks) {
       console.log(`${c.ok ? '✓' : '✗'} ${c.nombre} — ${c.detalle}`);

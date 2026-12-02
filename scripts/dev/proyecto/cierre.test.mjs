@@ -3,10 +3,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import net from 'node:net';
 import { raizTemporales } from '../../shared/rutas.mjs';
-import { comprobarRoadmap, comprobarProcesos, PUERTOS_PROTEGIDOS } from './cierre.mjs';
+import { comprobarRoadmap, comprobarProcesos, comprobarSello, PUERTOS_PROTEGIDOS } from './cierre.mjs';
+import { huellaArbolCli, rutaSello } from './gate.mjs';
+import { BIN_GIT } from '../../shared/binarios.mjs';
 
 /* [por que] AGENTS §0.2: los temporales van a la raíz de temporales, nunca a %TEMP%. */
 const BASE_TMP = join(raizTemporales(), 'cierre-tests');
@@ -203,5 +206,64 @@ test('procesos: un puerto propio escuchando falla con su número', async () => {
     assert.match(c.detalle, new RegExp(`escuchan: ${puerto}`));
   } finally {
     await new Promise((r) => srv.close(r));
+  }
+});
+
+/* --- Sello del autogate (F5) ------------------------------------------------------------- */
+/* [por que] Antes, `Arranque cierre` solo miraba los hallazgos: una tarea se cerraba con el
+ * autogate del proyecto (tests, tsc, build) roto porque nunca se comprobaba que hubiera pasado.
+ * El sello ata el gate a la huella EXACTA del árbol que se midió. */
+
+function repoSellado() {
+  mkdirSync(BASE_TMP, { recursive: true });
+  const dir = mkdtempSync(join(BASE_TMP, 's-'));
+  const git = (...args) => execFileSync(BIN_GIT, ['-C', dir, ...args], { stdio: 'pipe', timeout: 20_000 });
+  return { dir, git };
+}
+
+test('sello: sin comandos.gate se omite', () => {
+  const c = comprobarSello('p', { comandos: { gate: null } }, '/no/existe');
+  assert.equal(c.ok, true);
+  assert.match(c.detalle, /omitida|sin comandos/);
+});
+
+test('sello: sin sello previo el cierre falla y dice qué ejecutar', () => {
+  const { dir } = repoSellado();
+  try {
+    const c = comprobarSello('p-sin-sello', { comandos: { gate: 'npm test' } }, dir, undefined, dir);
+    assert.equal(c.ok, false);
+    assert.match(c.accion, /--cierre/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sello: vale solo sobre el mismo árbol; un cambio posterior lo invalida', () => {
+  const { dir, git } = repoSellado();
+  const id = 'p-sellado';
+  try {
+    git('init', '--quiet');
+    git('config', 'user.email', 't@t');
+    git('config', 'user.name', 't');
+    writeFileSync(join(dir, 'a.txt'), 'uno');
+    git('add', 'a.txt');
+    git('commit', '--quiet', '-m', 'base');
+    /* Como en el repo del manager: `data/` no se versiona, así que el sello no ensucia la
+     * huella del árbol que él mismo describe. */
+    writeFileSync(join(dir, '.gitignore'), 'data/\n');
+    git('add', '.gitignore');
+    git('commit', '--quiet', '-m', 'ignora data');
+    /* Sello escrito a mano con la misma huella que usará el cierre: `escribirSelloCierre`
+     * necesita el registro privado para localizar el proyecto, y aquí sobra. */
+    const ruta = rutaSello(id, null, dir);
+    mkdirSync(join(dir, 'data', 'gate-cierre'), { recursive: true });
+    writeFileSync(ruta, JSON.stringify({ clave: id, tarea: null, selladoEn: 'ahora', huella: huellaArbolCli(dir), baseCreadaEn: null }));
+    assert.equal(comprobarSello(id, { comandos: { gate: 'npm test' } }, dir, undefined, dir).ok, true);
+    writeFileSync(join(dir, 'a.txt'), 'otra cosa');
+    const c = comprobarSello(id, { comandos: { gate: 'npm test' } }, dir, undefined, dir);
+    assert.equal(c.ok, false);
+    assert.match(c.detalle, /cambió después/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

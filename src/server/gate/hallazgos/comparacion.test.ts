@@ -1,8 +1,9 @@
 /* Tests de compararHallazgos (10AA-2 F9.4): puros, sin disco ni análisis. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { claveHallazgo, compararHallazgos } from './comparacion.js';
+import { archivosTocados, claveHallazgo, compararHallazgos, marcarEnTocados } from './comparacion.js';
 import type { HallazgoSentinel } from '../../../shared/types.js';
+import type { PuertoGit } from '../../scanner/puertoGit.js';
 
 function h(over: Partial<HallazgoSentinel> = {}): HallazgoSentinel {
   return {
@@ -103,4 +104,58 @@ test('dos escaladas de la misma clave cuentan las dos (multiconjunto)', () => {
   );
   assert.equal(r.nuevos.length, 2);
   assert.equal(r.resueltos, 2);
+});
+
+/* --- Deuda heredada en archivos tocados (F5) ------------------------------------------- */
+
+type FakeGit = { cambiados?: string[] | null; nuevos?: string[] };
+
+function puertoFalso(archivos: FakeGit = {}): PuertoGit {
+  /* `-z` separa con NUL: el puerto falso imita la salida real, terminador incluido. */
+  const salida = (lista: string[] | null): string | null => (lista === null ? null : `${lista.join('\0')}\0`);
+  return {
+    git: () => null,
+    gitAsync: async (_ruta: string, args: string[]): Promise<string | null> => {
+      /* [por que sin `??`] `cambiados: null` significa «git falló»; `?? []` lo convertiría en
+       * «no cambió nada», que es el caso contrario al que prueba este fixture. */
+      if (args[0] === 'diff') return 'cambiados' in archivos ? salida(archivos.cambiados as string[] | null) : 'src/a.ts\0';
+      if (args[0] === 'ls-files') return salida(archivos.nuevos ?? []);
+      return null;
+    },
+  };
+}
+
+test('archivosTocados junta cambiados y sin seguimiento, sin vacíos', async () => {
+  const t = await archivosTocados('/x', null, puertoFalso({ cambiados: ['src/a.ts'], nuevos: ['src/nuevo.ts'] }));
+  assert.deepEqual([...(t ?? [])].sort(), ['src/a.ts', 'src/nuevo.ts']);
+});
+
+test('archivosTocados devuelve null si git falla: sin evidencia no se bloquea', async () => {
+  assert.equal(await archivosTocados('/x', null, puertoFalso({ cambiados: null })), null);
+});
+
+test('marcarEnTocados señala la deuda heredada que vive en un archivo tocado', () => {
+  const base = [
+    h({ archivo: 'src/a.ts', ruleId: 'vieja' }),
+    h({ archivo: 'src/b.ts', ruleId: 'ajena' }),
+  ];
+  const comparado = compararHallazgos(base, base); // 0 nuevos: el caso del falso verde
+  const r = marcarEnTocados(comparado, base, new Set(['src/a.ts']));
+  assert.equal(r.nuevos.length, 0);
+  assert.deepEqual(r.enArchivosTocados.map((x) => x.ruleId), ['vieja']);
+});
+
+test('marcarEnTocados no duplica lo que ya es nuevo', () => {
+  const base = [h({ archivo: 'src/a.ts' })];
+  const actual = [h({ archivo: 'src/a.ts' }), h({ archivo: 'src/a.ts', ruleId: 'otra' })];
+  const r = marcarEnTocados(compararHallazgos(base, actual), base, new Set(['src/a.ts']));
+  assert.deepEqual(r.nuevos.map((x) => x.ruleId), ['otra']);
+  assert.deepEqual(r.enArchivosTocados.map((x) => x.ruleId), ['regla-x']);
+});
+
+test('sin archivos tocados (o sin git) no se señala nada', () => {
+  const base = [h({ archivo: 'src/a.ts' })];
+  const comparado = compararHallazgos(base, base);
+  assert.deepEqual(marcarEnTocados(comparado, base, new Set()).enArchivosTocados, []);
+  assert.deepEqual(marcarEnTocados(comparado, base, null).enArchivosTocados, []);
 });
