@@ -10,8 +10,8 @@ import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { BIN_GIT } from '../plataforma/sistema/binarios.js';
-import { RAIZ_REPO } from '../plataforma/rutas.js';
+import { BIN_GIT } from '../../plataforma/sistema/binarios.js';
+import { RAIZ_REPO } from '../../plataforma/rutas.js';
 
 const ejecutar = promisify(execFile);
 export const VENTANA_FLUSH_MS = 15_000;
