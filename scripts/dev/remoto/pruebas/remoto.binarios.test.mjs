@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { cargoInterno, colaCargoRun, esCargoRun, nombreBinario, parsearCargoToml, reescribirLanzamiento } from '../binario.mjs';
-import { comandoPublicarBinarios, esBotonReescribible, rutaBinRemota } from '../comandos.mjs';
+import { comandoPublicarBinarios, comandoRemotoUp, esBotonReescribible, rutaBinRemota } from '../comandos.mjs';
 
 const TOML_BACKEND = '[package]\nname = "glory-backend"\nversion = "0.1.0"\n';
 const TOML_WORKSPACE = '[workspace]\nmembers = ["pulse"]\n';
@@ -108,9 +108,22 @@ test('el boton real de glory-pulse se reescribe con el binario de su [[bin]]', (
 
 test('la copia es atómica y va a una carpeta por proyecto', () => {
   const cmd = comandoPublicarBinarios({ target: '/var/tmp/glory-target/pulse_main' }, 'pulse', ['glory-backend']);
-  assert.match(cmd, /mkdir -p '\$HOME\/taller\/_bin\/pulse'/);
-  assert.match(cmd, /cp '\/var\/tmp\/glory-target\/pulse_main\/debug\/glory-backend' '\$HOME\/taller\/_bin\/pulse\/\.glory-backend\.tmp'/);
-  assert.match(cmd, /mv -f .*\.glory-backend\.tmp' '\$HOME\/taller\/_bin\/pulse\/glory-backend'/);
+  // `$HOME` va entre comillas dobles: entre simples llegaría literal y la copia iría a un `./$HOME`.
+  assert.match(cmd, /mkdir -p "\$HOME\/taller\/_bin\/pulse"/);
+  assert.match(cmd, /cp '\/var\/tmp\/glory-target\/pulse_main\/debug\/glory-backend' "\$HOME\/taller\/_bin\/pulse\/\.glory-backend\.tmp"/);
+  assert.match(cmd, /mv -f .*\.glory-backend\.tmp" "\$HOME\/taller\/_bin\/pulse\/glory-backend"/);
+});
+
+test('el botón publicado conserva $HOME expandible al llegar al tmux', () => {
+  const rutas = { dirRemoto: '/srv/taller/P', dirLogs: '/srv/taller/_logs/P', target: '/var/tmp/glory-target/P_main' };
+  const bin = rutaBinRemota('glory-pulse', 'pulse-server');
+  // Botón real: `env K=V <ruta publicada>`; con comillas simples `$HOME` no expandiría y el exec fallaría.
+  const cmd = comandoRemotoUp({ lockWrapper: 'flock' }, rutas, 'P', 3001, ['env', 'STATIC_DIR=frontend/dist', bin]);
+  assert.ok(cmd.includes(`"${bin}"`));
+  assert.ok(!cmd.includes(`'${bin}'`));
+  // El resto de tokens sigue entre comillas simples.
+  assert.ok(cmd.includes("'env'"));
+  assert.ok(cmd.includes("'STATIC_DIR=frontend/dist'"));
 });
 
 test('un nombre de binario raro no llega a la shell', () => {

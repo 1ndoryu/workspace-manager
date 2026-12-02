@@ -10,6 +10,14 @@ export const sesionTmux = (id, puerto) => `dev-${slugSesion(id)}-${puerto}`;
  * cada proyecto: el servidor deja de ejecutar su exe desde `/var/tmp/glory-target` y ese target
  * queda podable en cuanto termina el build. */
 export const DIR_BIN = '$HOME/taller/_bin';
+// [por que] `$HOME` tiene que seguir expandiéndose en la 89: entre comillas simples llegaría literal
+// y el binario se publicaría en `./$HOME/...` (y el botón no lo encontraría). Con comillas dobles
+// expande y el resto del token sigue protegido; cualquier otro `$` se rechaza, que sí sería un error.
+const qBin = (ruta) => {
+  if (!ruta.startsWith('$HOME/')) return shQuote(ruta);
+  if (/\$/.test(ruta.slice(6))) throw new Error(`ruta remota con variable no soportada: ${ruta}`);
+  return `"${ruta}"`;
+};
 const nombreValido = (bin) => /^[A-Za-z0-9_.-]+$/.test(bin);
 export const rutaBinRemota = (id, bin) => `${DIR_BIN}/${slugSesion(id)}/${bin}`;
 
@@ -19,9 +27,11 @@ export function comandoPublicarBinarios(rutas, id, bins) {
   const destino = `${DIR_BIN}/${slugSesion(id)}`;
   const partes = bins.filter(nombreValido).map((bin) => {
     const origen = `${rutas.target}/debug/${bin}`;
-    return `cp ${shQuote(origen)} ${shQuote(`${destino}/.${bin}.tmp`)} && chmod +x ${shQuote(`${destino}/.${bin}.tmp`)} && mv -f ${shQuote(`${destino}/.${bin}.tmp`)} ${shQuote(`${destino}/${bin}`)}`;
+    const tmp = `${destino}/.${bin}.tmp`;
+    const final = `${destino}/${bin}`;
+    return `cp ${shQuote(origen)} ${qBin(tmp)} && chmod +x ${qBin(tmp)} && mv -f ${qBin(tmp)} ${qBin(final)}`;
   });
-  return `mkdir -p ${shQuote(destino)} && ${partes.join(' && ')}`;
+  return `mkdir -p ${qBin(destino)} && ${partes.join(' && ')}`;
 }
 
 /* Botones remotos listos para lanzar: resuelve el binario de cada `cargo run` (leyendo el Cargo.toml
@@ -120,7 +130,9 @@ function comandoRegistrar(sesion, rutas, id, puerto, argumento) {
 
 export function comandoRemotoUp(config, rutas, id, puerto, boton, env = {}, supervisar = false) {
   const log = `${rutas.dirLogs}/dev-up-${id}-${puerto}.log`;
-  const base = `${PATH_NODE}${SQLX_OFFLINE}${SIN_RUSTC_WRAPPER}${prefijoEnv(env)}CARGO_TARGET_DIR=${shQuote(rutas.target)} ${boton.map(shQuote).join(' ')}`;
+  // [por que] El botón puede traer la ruta publicada en `$HOME/taller/_bin` (prepararBinarios) y esa
+  // variable tiene que expandirse en la 89; el resto de tokens sí van con comillas simples.
+  const base = `${PATH_NODE}${SQLX_OFFLINE}${SIN_RUSTC_WRAPPER}${prefijoEnv(env)}CARGO_TARGET_DIR=${shQuote(rutas.target)} ${boton.map(qBin).join(' ')}`;
   const interno = supervisar ? bucleSupervisado(base, log) : `${base} >> ${shQuote(log)} 2>&1`;
   const sesion = sesionTmux(id, puerto);
   const argumento = `bash -lc ${shQuote(interno)}`;
