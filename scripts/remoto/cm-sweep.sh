@@ -31,6 +31,10 @@
 #   sin esperar a la siguiente: así el suelo deja de tocarse.
 # - Suelo: si aun así no llega, la última línea es BLOQUEADO y cm-heavy se niega a compilar.
 #   Los builds de Docker de Coolify no pasan por cm-heavy: esa parte queda fuera (ver plan F5).
+# - v3 (plan 02CA-1/F3): un lock propio (`cm-sweep.lock`) serializa las corridas; el de cm-heavy
+#   se toma DESPUÉS y solo para targets (orden sweep -> heavy, nunca al revés: sin deadlock). Los
+#   targets de ramas de trabajo caducan a 12 h, cada proyecto tiene tope de 4 GB y el suelo poda
+#   del más viejo al más nuevo parando en el objetivo, en vez de vaciar todos los targets.
 
 set -uo pipefail
 
@@ -50,13 +54,26 @@ CASA=${CM_SWEEP_CASA:-${HOME:?sin HOME: define CM_SWEEP_CASA}}
 HOJA_TARGET=${CM_SWEEP_HOJA_TARGET:-glory-target}
 HOJA_CALIDAD=${CM_SWEEP_HOJA_CALIDAD:-glory-quality}
 LOCK=${CM_SWEEP_LOCK:-/run/lock/cm-heavy.lock} # parametrizable: los señuelos lo mueven a su caja
-# Umbrales y presupuesto (D5): con techos 20+10+13+20+15 = 78 GB en un disco de 96 sobran 18 GB.
+# Lock propio del barrido (F3, plan 02CA-1): con 3 agentes lanzándolo a la vez dos corridas se
+# pisaban los borrados y la segunda medía un disco que la primera estaba vaciando. NO es el lock de
+# cm-heavy: ese sigue siendo el único dueño de /var/tmp/glory-target. El orden es siempre
+# sweep -> heavy, nunca al revés, así que no puede haber deadlock AB/BA (§3.3 del plan).
+SELF_LOCK=${CM_SWEEP_SELF_LOCK:-/run/lock/cm-sweep.lock}
+SELF_ESPERA_S=${CM_SWEEP_SELF_ESPERA_S:-30}
+# Umbrales y presupuesto (D5): con techos 16+10+13+20+15 = 74 GB en un disco de 96 sobran 22 GB.
 OBJETIVO_GB=${CM_SWEEP_OBJETIVO_GB:-25}
 SUELO_GB=${CM_SWEEP_SUELO_GB:-15}
-TECHO_GB=${CM_SWEEP_TECHO_GB:-20}
+TECHO_GB=${CM_SWEEP_TECHO_GB:-16}
+# [F0 2026-12-02] Un proyecto medía 4,9 GB de target para un backend que se recompila en un minuto.
+# El tope recorta lo que Cargo regenera solo antes de que el techo global tenga que decidir.
+MAX_PROYECTO_GB=${CM_SWEEP_MAX_PROYECTO_GB:-4}
+MAX_PROYECTO_H=${CM_SWEEP_MAX_PROYECTO_H:-2}
 BUILDX_GB=${CM_SWEEP_BUILDX_GB:-10}
 IMG_POR_SITIO=${CM_SWEEP_IMG_POR_SITIO:-2}
 UMBRAL_H=${CM_SWEEP_UMBRAL_H:-48}
+# Ramas de trabajo (`proyecto_feature`): una rama olvidada ocupa lo mismo que `_main` y nadie la va
+# a usar mañana. Se podan a las 12 h en mantenimiento y a las 2 h en aviso (nivel 2 ya es 0).
+UMBRAL_RAMA_H=${CM_SWEEP_UMBRAL_RAMA_H:-12}
 # En el suelo se espera al lock antes de rendirse: es la corrida en la que importa podar targets.
 ESPERA_LOCK_S=${CM_SWEEP_ESPERA_LOCK_S:-180}
 CALIDAD_POR_HERRAMIENTA=${CM_SWEEP_CALIDAD_POR_HERRAMIENTA:-1}
@@ -122,6 +139,16 @@ log() {
   printf '[%s] %s\n' "$ts" "$*" >>"$LOG"
   printf '[%s] %s\n' "$ts" "$*"
 }
+
+# Serialización de corridas (F3). Dos barridos a la vez se pelean por los mismos directorios y uno
+# mide lo que el otro está vaciando. Se espera poco y se cede: el timer vuelve en 15 min.
+# Si el fichero no se puede crear (otro sistema, otra política) se sigue sin lock: el barrido nunca
+# debe quedarse sin correr por un permiso.
+if exec 7>>"$SELF_LOCK" 2>/dev/null; then
+  flock -w "$SELF_ESPERA_S" 7 || { log "otro cm-sweep en marcha tras ${SELF_ESPERA_S} s; se omite esta corrida"; exit 0; }
+else
+  log "aviso: sin lock propio ($SELF_LOCK); se corre sin serializar"
+fi
 libre_gb() { df -BG --output=avail / | tail -1 | tr -dc '0-9'; }
 # Sin `awk`: `borrar` lo llama una vez por candidato y cada proceso costaba ~4,7 ms (medido: 14 s
 # de los 15 s de la pasada de /tmp, que es la que más candidatos tiene). Trunca en vez de redondear,
@@ -309,6 +336,9 @@ fijar_umbrales() {
   case $NIVEL in
     0) H_TARGET=$UMBRAL_H; H_VTMP=24;  H_TMP=24; H_CASA=168; H_CARO=168 ;;
     1) H_TARGET=12;        H_VTMP=2;   H_TMP=2;  H_CASA=24;  H_CARO=48 ;;
+    # [F3 02CA-1] En el suelo los targets NO se podan por umbral (era `0`: todo, y el siguiente
+    # build recompilaba el mundo). Los recorta `poda_gradual` al final, del más viejo al más nuevo
+    # y parando en el objetivo, con la protección de 1 h que esa función aplica.
     2) H_TARGET=0;         H_VTMP=0;   H_TMP=0;  H_CASA=0;   H_CARO=0 ;;
   esac
 }
@@ -393,8 +423,40 @@ podar_incremental() {
   return 0
 }
 
+# Umbral de un target concreto. Las ramas de trabajo (`proyecto_feature`) caducan antes que las
+# principales (`proyecto_main`): 12 h en mantenimiento, 2 h en aviso, 0 en suelo (nivel 2 ya lo fija
+# H_TARGET=0 y manda el nivel).
+umbral_target() {
+  local base=${1%/} rama
+  # Sin `_<rama>` en el nombre no se puede saber: se trata como principal (conservador).
+  case "${base##*/}" in *_*) rama=${base##*_} ;; *) rama=main ;; esac
+  if [[ "$rama" == main || "$rama" == master ]]; then printf '%s\n' "$H_TARGET"; return; fi
+  (( NIVEL == 1 )) && printf '2\n' || printf '%s\n' "$UMBRAL_RAMA_H"
+}
+
+# Recorta un target que pasa del tope por proyecto (19AA-11). No borra el target: primero lo que
+# Cargo regenera solo y sin coste de descarga (`debug/incremental` y `debug/build` viejos). El
+# `debug/deps` se deja: tirarlo obliga a recompilar todas las dependencias.
+recortar_proyecto() {
+  local t=${1%/} ant inc bld d n=0 d0
+  local tope=$(( MAX_PROYECTO_GB * 1073741824 ))
+  d0=$(bytes_de "$t"); d0=${d0:-0}
+  (( d0 > tope )) || return 0
+  inc="$t/debug/incremental"; bld="$t/debug/build"
+  for d in "$inc" "$bld"; do
+    [[ -d "$d" ]] || continue
+    # Solo subdirectorios sin tocar en MAX_PROYECTO_H horas; el mapa de /proc ya vetó lo vivo.
+    while IFS= read -r ant; do
+      borrar "$ant" "tope por proyecto ${MAX_PROYECTO_GB} GB (sin uso desde ${MAX_PROYECTO_H} h)"
+      n=$((n + 1))
+    done < <(find "$d" -mindepth 1 -maxdepth 2 -type d -mmin "+$((MAX_PROYECTO_H * 60))" -print 2>/dev/null | head -400)
+  done
+  (( n > 0 )) && log "tope: ${t##*/} $(gb "$d0") GB, se podaron $n directorios regenerables"
+  return 0
+}
+
 limpiar_targets() {
-  local techo=$(( $1 * 1073741824 )) t total n0=$BORRADOS b0=$LIBERADO
+  local techo=$(( $1 * 1073741824 )) t total n0=$BORRADOS b0=$LIBERADO u h
   [[ -d "$RAIZ" ]] || return 0
   [[ "${RAIZ##*/}" == "$HOJA_TARGET" ]] \
     || { log "targets: hoja inesperada en $RAIZ (se esperaba $HOJA_TARGET), omitido"; return 0; }
@@ -405,24 +467,76 @@ limpiar_targets() {
   else
     flock -n 8 || { log "targets: omitidos, cm-heavy tiene el lock (build en marcha); el resto de la limpieza sigue"; exec 8>&-; return 0; }
   fi
-  for t in "$RAIZ"/*/; do
-    t=${t%/}; [[ -d "$t" ]] || continue
-    (( H_TARGET > 0 )) && ! antiguo "$t" "$H_TARGET" && continue
-    borrar "$t" "target sin uso desde ${H_TARGET} h"
-  done
+  marcar_tamanos "$RAIZ"
+  # [F3 02CA-1] En el suelo (nivel 2) NO se borran targets enteros aquí: el paso 4 los recorta del
+  # más viejo al más nuevo parando en el objetivo, y así el build de después conserva casi todo su
+  # `debug/deps`. Aquí solo se recorta lo regenerable y se poda el incremental.
+  if (( NIVEL < 2 )); then
+    for t in "$RAIZ"/*/; do
+      t=${t%/}; [[ -d "$t" ]] || continue
+      h=$(umbral_target "$t")
+      (( h > 0 )) && ! antiguo "$t" "$h" && continue
+      borrar "$t" "target sin uso desde ${h} h"
+    done
+  fi
+  recortar_proyecto_each
   podar_incremental
-  # Techo: si aún pasa de TECHO_GB, se quitan los más antiguos (nunca los protegidos).
+  # Techo: si aún pasa de TECHO_GB, se quitan los más antiguos (nunca los protegidos). Los que
+  # pasan del tope por proyecto van primero aunque no sean los más viejos (19AA-11).
   total=$(bytes_de "$RAIZ"); total=${total:-0}
   if (( total > techo )); then
-    while read -r _ t; do
+    while read -r _ u t; do
       total=$(bytes_de "$RAIZ"); total=${total:-0}
       (( total <= techo )) && break
       borrar "$t" "techo ${TECHO_GB} GB"
-    done < <(for t in "$RAIZ"/*/; do t=${t%/}; u=$(ultima "$t"); printf '%s %s\n' "${u:-0}" "$t"; done | sort -n)
+    done < <(for t in "$RAIZ"/*/; do
+               t=${t%/}; u=$(ultima "$t")
+               b=$(bytes_de "$t"); b=${b:-0}
+               # Prioridad 0 si se pasa del tope por proyecto y lleva > MAX_PROYECTO_H sin uso.
+               p=1
+               if (( b > MAX_PROYECTO_GB * 1073741824 )) && antiguo "$t" "$MAX_PROYECTO_H"; then p=0; fi
+               printf '%s %s %s\n' "$p" "${u:-0}" "$t"
+             done | sort -k1,1n -k2,2n)
   fi
   flock -u 8; exec 8>&-
   resumen "targets" "$n0" "$b0"
 }
+
+recortar_proyecto_each() {
+  local t
+  for t in "$RAIZ"/*/; do [[ -d "$t" ]] && recortar_proyecto "$t"; done
+}
+
+# Poda gradual por objetivo (F3, plan 02CA-1). Sustituye a `limpiar_targets 0`, que en el suelo
+# borraba todos los targets y mandaba al siguiente build a recompilar el mundo entero: en la 89 eso
+# son ~40 min por proyecto y, con el disco ya justo, es la peor hora para pedirlo.
+# Orden: primero los que no se tocaron en 60 min (una compilación en curso escribe ahí), del más
+# viejo al más nuevo, parando en cuanto se llega al objetivo.
+poda_gradual() {
+  local t u n=0 libre
+  [[ -d "$RAIZ" ]] || return 0
+  [[ "${RAIZ##*/}" == "$HOJA_TARGET" ]] || { log "suelo: hoja inesperada en $RAIZ, omitido"; return 0; }
+  exec 8>>"$LOCK"
+  flock -w "$ESPERA_LOCK_S" 8 || { log "suelo: targets omitidos, cm-heavy tiene el lock tras ${ESPERA_LOCK_S} s"; exec 8>&-; return 0; }
+  # Las protecciones se recalculan aquí: los objetivos anteriores dejaron sus propios CON_DATOS y
+  # TIENE_GIT, y `borrar` decide con esos conjuntos.
+  marcar_protecciones "$RAIZ" archivos
+  marcar_tamanos "$RAIZ"
+  while read -r u t; do
+    libre=$(libre_gb)
+    (( libre >= OBJETIVO_GB )) && break
+    # `u` ya es la última escritura en segundos: menos de 60 min = hay vida dentro.
+    (( $(date +%s) - ${u:-0} < 3600 )) && continue
+    borrar "$t" "suelo: poda gradual (objetivo ${OBJETIVO_GB} GB)" && n=$((n + 1))
+  done < <(for t in "$RAIZ"/*/; do
+             t=${t%/}; [[ -d "$t" ]] || continue
+             u=$(ultima "$t"); printf '%s %s\n' "${u:-0}" "$t"
+           done | sort -n)
+  flock -u 8; exec 8>&-
+  libre=$(libre_gb)
+  log "suelo: $n targets podados; $libre GB libres (objetivo ${OBJETIVO_GB} GB)"
+}
+
 
 # --- Objetivo 2: artefactos de calidad por commit ----------------------------
 # /var/tmp/glory-quality/<herramienta>/<commit>: se conserva el commit más reciente de cada
@@ -603,17 +717,28 @@ if (( ! DRY )); then
   apt-get clean >/dev/null 2>&1
 fi
 
-# 4. Suelo duro: si aun así no llega, poda agresiva de targets y caché de build entera.
+# 4. Suelo duro: en vez de `limpiar_targets 0` (que borraba TODOS los targets y dejaba al siguiente
+#    `cargo build` recompilando desde cero), poda gradual del target más viejo al más nuevo, parando
+#    en cuanto se llega al objetivo. Primero BuildKit a 4 GB (barato y regenerable); `prune -af` solo
+#    si aun así no hay suelo.
 libre=$(libre_gb)
 if (( ! DRY )) && (( libre < SUELO_GB )); then
-  log "suelo: $libre GB libres < $SUELO_GB GB; poda agresiva"
-  H_TARGET=0
+  log "suelo: $libre GB libres < $SUELO_GB GB; poda gradual"
+  antes=$(cache_buildx)
+  docker buildx prune -f --max-used-space "4GB" >/dev/null 2>&1
+  log "docker: caché de build $(gbsi "$antes") -> $(gbsi "$(cache_buildx)") GB (recortada a 4 GB por suelo)"
+  libre=$(libre_gb)
+fi
+if (( ! DRY )) && (( libre < SUELO_GB )); then
   # Es el borrado más destructivo de la corrida y llega al final: el mapa se relee justo antes.
   construir_mapa_en_uso
-  limpiar_targets 0
+  poda_gradual
+  libre=$(libre_gb)
+fi
+if (( ! DRY )) && (( libre < SUELO_GB )); then
   antes=$(cache_buildx)
   docker buildx prune -af >/dev/null 2>&1
-  log "docker: caché de build $(gbsi "$antes") -> $(gbsi "$(cache_buildx)") GB (vaciada por suelo)"
+  log "docker: caché de build $(gbsi "$antes") -> $(gbsi "$(cache_buildx)") GB (vaciada: el suelo sigue sin alcanzarse)"
   libre=$(libre_gb)
 fi
 

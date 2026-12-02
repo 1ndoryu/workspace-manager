@@ -7,8 +7,8 @@
  * falso. Nada de esto toca el disco real: todas las raíces viven en una caja temporal. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, readlinkSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -68,6 +68,9 @@ function entorno(d, { suelo = 99, objetivo = 25, extra = {} } = {}) {
     CM_SWEEP_LOG: d.log,
     CM_SWEEP_ESTADO: d.estado,
     CM_SWEEP_LOCK: d.lock,
+    // El lock propio cae en la caja: sin esto todas las corridas de la suite compartirían el del
+    // sistema y la segunda saldría antes de probar nada.
+    CM_SWEEP_SELF_LOCK: path.join(d.raiz, 'cm-sweep.lock'),
     CM_TARGET_BASE: d.target,
     CM_QUALITY_BASE: d.calidad,
     CM_VAR_TMP: d.varTmp,
@@ -89,6 +92,18 @@ function correr(d, opts = {}) {
   return readFileSync(d.log, 'utf8');
 }
 
+/* Corrida REAL dentro de la caja: solo para lo que vive detrás de `! DRY` (poda gradual del suelo).
+ * Todas las raíces son de la caja temporal, así que no toca nada del disco de verdad. */
+function correrReal(d, opts = {}) {
+  const r = spawnSync('bash', [SCRIPT], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 180_000,
+    env: entorno(d, opts),
+  });
+  return { log: readFileSync(d.log, 'utf8'), salida: `${r.stdout ?? ''}${r.stderr ?? ''}`, codigo: r.status };
+}
+
 /* Corrida en segundo plano, para mirar el log mientras corre. Devuelve el proceso y el log de
  * ahora mismo (el fichero puede no existir todavía: un fallo ahí es «aún no hay nada»). */
 function correrEnFondo(d, opts = {}) {
@@ -98,6 +113,7 @@ function correrEnFondo(d, opts = {}) {
 }
 
 const esperar = (ms) => new Promise((r) => setTimeout(r, ms));
+const existe = (ruta) => existsSync(ruta);
 const esperarA = async (cond, topeMs = 10_000) => {
   for (let t = 0; t < topeMs; t += 25) {
     if (cond()) return true;
@@ -240,6 +256,91 @@ test('nivel 1: respeta el umbral de 2 h en /var/tmp', { skip: OMITIR }, () => {
  * —un build cruzado, que no pasa por cm-heavy— no estaba en él. El señuelo va al ÚLTIMO objetivo
  * (cachés de casa) y el ruido de /var/tmp, que es el primero, da margen para que la corrida siga
  * viva cuando el proceso arranque. */
+/* F3 (plan 02CA-1): con tres agentes lanzando el barrido, dos corridas a la vez se pisaban y una
+ * medía lo que la otra vaciaba. El lock propio las serializa y la que llega tarde se retira. */
+test('el lock propio serializa las corridas (F3)', { skip: OMITIR }, async () => {
+  const d = caja();
+  const suelta = path.join(d.raiz, 'tomo-el-lock');
+  const p = spawn('bash', ['-c', `exec 7>>"${path.join(d.raiz, 'cm-sweep.lock')}"; flock 7; touch "${suelta}"; sleep 10`], { stdio: 'ignore' });
+  try {
+    assert.ok(await esperarA(() => existe(suelta)), 'el agarrador no tomó el lock');
+    const log = correr(d, { extra: { CM_SWEEP_SELF_ESPERA_S: '1' } });
+    assert.ok(log.includes('otro cm-sweep en marcha tras 1 s; se omite esta corrida'), `no se retiró; log:\n${log}`);
+    assert.ok(!log.includes('inicio: nivel'), 'corrió pese a tener otro barrido delante');
+  } finally {
+    p.kill('SIGKILL');
+    rmSync(d.raiz, { recursive: true, force: true });
+  }
+});
+
+/* Las ramas de trabajo caducan antes que `_main`: una rama olvidada ocupa lo mismo y nadie la usa. */
+test('señuelo: el target de una rama de trabajo caduca a las 12 h y el de main aguanta (F3)', { skip: OMITIR }, () => {
+  const d = caja();
+  try {
+    const main = path.join(d.target, 'proyecto_main');
+    const rama = path.join(d.target, 'proyecto_feature');
+    for (const t of [main, rama]) {
+      mkdirSync(t, { recursive: true });
+      writeFileSync(path.join(t, 'f.txt'), 'x');
+      const hace20h = new Date(Date.now() - 20 * 3600 * 1000);
+      for (const f of [t, path.join(t, 'f.txt')]) utimesSync(f, hace20h, hace20h);
+    }
+    const log = correr(d, { suelo: 1, objetivo: 1 });
+    assert.ok(log.includes('inicio: nivel 0,'), `no corrió en nivel 0; log:\n${log}`);
+    assert.ok(borraria(log, rama), `no podó la rama de trabajo; log:\n${log}`);
+    assert.ok(!borraria(log, main), 'podó el target de main con 20 h y umbral de 48 h');
+  } finally {
+    rmSync(d.raiz, { recursive: true, force: true });
+  }
+});
+
+/* 19AA-11: un proyecto pasaba de 4 GB de target. Se recorta lo que Cargo regenera solo —incremental
+ * y build—; el target y su `debug/deps` se quedan (rehacer deps es recompilar el mundo). */
+test('señuelo: el tope por proyecto recorta incremental y build, no el target (F3)', { skip: OMITIR }, () => {
+  const d = caja();
+  try {
+    const t = path.join(d.target, 'proyecto_main');
+    const inc = path.join(t, 'debug', 'incremental', 'crate-abc', 's1');
+    const bld = path.join(t, 'debug', 'build', 'dep-xyz');
+    const deps = path.join(t, 'debug', 'deps');
+    for (const x of [inc, bld, deps]) mkdirSync(x, { recursive: true });
+    writeFileSync(path.join(deps, 'lib.rlib'), 'x');
+    // Tope en 0 GB: cualquier cosa ya lo supera, y el umbral de uso en 0 h deja todo candidato.
+    const log = correr(d, { suelo: 1, objetivo: 1, extra: { CM_SWEEP_MAX_PROYECTO_GB: '0', CM_SWEEP_MAX_PROYECTO_H: '0' } });
+    assert.ok(borraria(log, path.join(t, 'debug', 'incremental', 'crate-abc')), `no recortó incremental; log:\n${log}`);
+    assert.ok(!borraria(log, t), 'borró el target entero en vez de recortarlo');
+    assert.ok(!borraria(log, deps), 'borró debug/deps (recompilar dependencias es lo caro)');
+  } finally {
+    rmSync(d.raiz, { recursive: true, force: true });
+  }
+});
+
+/* El suelo ya no vacía todos los targets (`limpiar_targets 0`): poda del más viejo al más nuevo y
+ * se detiene al llegar al objetivo. Es lo que evita que un build de 40 min empiece de cero. */
+test('señuelo: el suelo poda gradual y se detiene en el objetivo (F3)', { skip: OMITIR }, () => {
+  const d = caja();
+  try {
+    const viejo = path.join(d.target, 'proyecto_main');
+    mkdirSync(viejo, { recursive: true });
+    writeFileSync(path.join(viejo, 'f.txt'), 'x');
+    const hace3dias = new Date(Date.now() - 3 * 24 * 3600 * 1000);
+    for (const f of [viejo, path.join(viejo, 'f.txt')]) utimesSync(f, hace3dias, hace3dias);
+    // Con objetivo inalcanzable la poda gradual se lleva el target viejo.
+    const r = correrReal(d, { suelo: 99, objetivo: 99 });
+    assert.ok(r.log.includes('suelo:') && r.log.includes('poda gradual'), `no entró en la poda gradual; log:\n${r.log}`);
+    assert.ok(!existe(viejo), `no podó el target viejo; log:\n${r.log}`);
+    // Con objetivo ya cumplido no toca nada: la poda se detiene antes del primer borrado.
+    const otro = path.join(d.target, 'otro_main');
+    mkdirSync(otro, { recursive: true });
+    writeFileSync(path.join(otro, 'f.txt'), 'x');
+    for (const f of [otro, path.join(otro, 'f.txt')]) utimesSync(f, hace3dias, hace3dias);
+    const r2 = correrReal(d, { suelo: 99, objetivo: 1 });
+    assert.ok(existe(otro), `podó aunque el objetivo ya estaba cumplido; log:\n${r2.log}`);
+  } finally {
+    rmSync(d.raiz, { recursive: true, force: true });
+  }
+});
+
 test('señuelo: un proceso que arranca a mitad de la corrida también se protege', { skip: OMITIR }, async () => {
   const d = caja();
   try {
