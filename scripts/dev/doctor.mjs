@@ -83,6 +83,7 @@ export {
 
 export {
   detectarRust,
+  perfilDevAdelgazado,
 } from './doctor/sistema/rust.mjs';
 
 export {

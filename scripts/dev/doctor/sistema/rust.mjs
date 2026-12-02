@@ -49,6 +49,22 @@ function manifestRust(rutaAbs, entrada) {
 }
 
 
+/* ¿El manifiesto trae un `[profile.dev]` adelgazado?
+ * [por que 02CA-1/F2] Cargo ya cuenta `debug = 1` como line-tables-only (0=none, 1=line-tables,
+ * 2=full): exigir la cadena literal marcaba como «sin perfil» manifiestos que sí lo tienen
+ * (tres de los del área, medidos el 2026-12-02), y el arreglo habría sido reescribir un archivo sano.
+ * Se acepta cualquier `debug` que no sea `2`/`true`/`full`, y también el bloque ausente si
+ * `[profile.dev.package."*"]` ya baja las dependencias. */
+export function perfilDevAdelgazado(texto) {
+  const seccion = String(texto ?? '').split(/^\s*\[/m).find((s) => /^\[profile\.dev\]/.test(`[${s}`));
+  // Sin bloque no hay perfil: dev queda en el valor por defecto de Cargo (debug=2, full).
+  if (!seccion) return false;
+  const debug = /^\s*debug\s*=\s*(.+)$/m.exec(`[${seccion}`)?.[1]?.trim();
+  // Sin `debug` explícito, el bloque existe pero no adelgaza la depuración.
+  if (debug === undefined) return false;
+  return debug === '0' || debug === '1' || /^"?(line-tables-only|limited)"?$/.test(debug);
+}
+
 function targetEfectivoRust(rutaAbs, envEntrada) {
   // [por que] Misma regla F0 de 05AA-1: env de la entrada > env de usuario >
   // in-tree. Solo dirs que existen (un wrapper por-rama que aun no compilo
@@ -163,8 +179,7 @@ export function detectarRust(registro, opts = {}) {
       const man = manifestRust(p.rutaAbs, p.entrada);
       if (man) {
         try {
-          const txt = readFileSync(man, 'utf8');
-          if (!/^\s*\[profile\.dev\]/m.test(txt) || !/line-tables-only/.test(txt)) sinPerfil.push(p.id);
+          if (!perfilDevAdelgazado(readFileSync(man, 'utf8'))) sinPerfil.push(p.id);
         } catch {
           /* manifiesto ilegible: se omite (fail-open). */
         }
