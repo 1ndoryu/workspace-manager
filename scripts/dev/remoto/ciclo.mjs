@@ -8,6 +8,8 @@ import { join } from 'node:path';
 import { sincronizarBd } from './bd/sincronizar.mjs';
 import { comandoConstruirFront, comandoNpmCi, comandoPrecompilar, comandoRemotoUp, rutaLogNpmCi, sesionTmux } from './comandos.mjs';
 import { contenidoEnvFrontend, contenidoEnvRemoto, entornoRemoto, validarHostRemoto } from './entorno.mjs';
+import { prepararBinarios } from './comandos.mjs';
+import { readFileSync as leerArchivo } from 'node:fs';
 import { escribirEstado, escribirEstadoTunel, leerEstado, rutaEstado } from './estado.mjs';
 import { ajenosEnPuertos, estadoRemoto, localesTodos, marcadorSonda, pararSesiones, pararSesionesPuertos, puertosConEntornoDistinto, puertosDeSalida, puertosTodos, resumenAjenos, rutaSonda } from './ficha.mjs';
 import { rutaAbsDe } from './red/rutaLocal.mjs';
@@ -16,6 +18,25 @@ import { escribirArchivoRemoto, sshRemoto } from './red/ssh.mjs';
 import { abrirTunel, abrirTunelInverso, abrirTunelPares, inversosNuestros, matarTunel, puertosLocalesDe, tunelPortatilVivo, tunelVivo, tunelesNuestrosEnPuertos, usaTunel } from './red/tunel.mjs';
 
 const TIMEOUT_BUILD_MS = 900_000;
+
+/* Botones remotos del modo efectivo con sus binarios Rust publicados en la 89 (20AA-33).
+ * [por que] El exe de un `cargo run` vive en el target del taller; si el servidor lo ejecuta desde
+ * allí, cm-sweep no puede borrar ese target. Se resuelve aquí una sola vez para todos los puertos. */
+async function prepararBotones(config, id, entrada, rutas, ficha) {
+  const botones = entrada.botonRemoto ?? entrada.boton;
+  // La ruta local del proyecto es la fuente de los Cargo.toml: la réplica de Mutagen es idéntica.
+  const r = await prepararBinarios({
+    dirProyecto: rutaAbsDe(ficha),
+    rutas,
+    id,
+    botones,
+    leerToml: (ruta) => {
+      try { return leerArchivo(ruta, 'utf8'); } catch { return ''; }
+    },
+    ssh: (cmd) => sshRemoto(config, cmd),
+  });
+  return r;
+}
 
 /* Sesiones VIVAS de esta entrada que NO estan bajo supervision. Se pregunta a tmux por el argv
  * real del bucle (`bucleSupervisado` deja el marcador `supervisar`), no al registro en disco.
@@ -129,11 +150,15 @@ async function prepararRemoto(config, id, entrada, rama, rutas, modo = modoDe(en
   }
   // El front se construye después del binario y antes de arrancar: si falla, nunca se arranca con un
   // `dist` viejo.
+  // [por que] Después de compilar y antes de lanzar: el binario recién construido se copia fuera del
+  // target y el tmux arranca la copia, no el exe de `glory-target` (20AA-33).
+  const binarios = await prepararBotones(config, id, entrada, rutas, entrada);
+  if (!binarios.ok) return { ok: false, resumen: binarios.error };
   if (modo === 'build') {
     const cf = await construirFrontRemoto(config, id, entrada, rutas);
     if (!cf.ok) return cf;
   }
-  return { ok: true, env, nombreBd };
+  return { ok: true, env, nombreBd, botones: binarios.botones };
 }
 
 // Puertos cuyo proceso vivo no tiene el entorno que pide el registro (otra rama, otro env). Solo lectura.
@@ -201,7 +226,9 @@ export async function upRemoto(config, id, entrada, args = []) {
         const libre = await esperarLibre(config, sinBucle, 15_000);
         if (!libre.ok) return { codigo: 1, resumen: `up ${id}: ${libre.motivo}: NO verde` };
         const remotos = puertosRemotosDe(entrada);
-        const botones = entrada.botonRemoto ?? entrada.boton;
+        const binarios = await prepararBotones(config, id, entrada, rutas, ficha);
+        if (!binarios.ok) return { codigo: 1, resumen: `up ${id}: ${binarios.error}: NO verde` };
+        const botones = binarios.botones;
         for (const p of sinBucle) {
           // Sin boton propio para ese puerto no se inventa uno: se sigue con el arranque normal.
           const boton = botones[remotos.indexOf(p)] ?? botones[0];
@@ -251,7 +278,7 @@ export async function upRemoto(config, id, entrada, args = []) {
   }
   const remotos = puertosRemotosDe(entrada);
   for (const [i, p] of remotos.entries()) {
-    const r = await sshRemoto(config, comandoRemotoUp(config, rutas, id, p, (entrada.botonRemoto ?? entrada.boton)[i], prep.env, supervisar));
+    const r = await sshRemoto(config, comandoRemotoUp(config, rutas, id, p, prep.botones[i], prep.env, supervisar));
     if (!r.ok) return { codigo: 1, resumen: `up ${id}: arranque remoto fallo (puerto ${p}): ${r.error}` };
   }
   const limiteMs = entrada.arranqueMs ?? 60_000;

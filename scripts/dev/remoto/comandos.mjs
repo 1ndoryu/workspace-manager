@@ -1,8 +1,56 @@
 /* Construccion de los comandos que corren en la VPS (arranque, build, npm ci, sondas). */
 
 import { SIN_RUSTC_WRAPPER, shQuote, slugSesion } from '../../remoto/rcargo.mjs';
+import { cargoInterno, nombreBinario, reescribirLanzamiento } from './binario.mjs';
 
 export const sesionTmux = (id, puerto) => `dev-${slugSesion(id)}-${puerto}`;
+
+/* Carpeta de binarios copiados en la 89 (20AA-33).
+ * [por que] `$HOME/taller` está en la lista `$NUNCA` de cm-sweep y fuera de la réplica Mutagen de
+ * cada proyecto: el servidor deja de ejecutar su exe desde `/var/tmp/glory-target` y ese target
+ * queda podable en cuanto termina el build. */
+export const DIR_BIN = '$HOME/taller/_bin';
+const nombreValido = (bin) => /^[A-Za-z0-9_.-]+$/.test(bin);
+export const rutaBinRemota = (id, bin) => `${DIR_BIN}/${slugSesion(id)}/${bin}`;
+
+// Copia atómica target → ~/taller/_bin: el proceso arranca siempre con una versión entera, nunca con
+// una mitad escrita. `chmod +x` antes del `mv` para que el inodo visible ya sea ejecutable.
+export function comandoPublicarBinarios(rutas, id, bins) {
+  const destino = `${DIR_BIN}/${slugSesion(id)}`;
+  const partes = bins.filter(nombreValido).map((bin) => {
+    const origen = `${rutas.target}/debug/${bin}`;
+    return `cp ${shQuote(origen)} ${shQuote(`${destino}/.${bin}.tmp`)} && chmod +x ${shQuote(`${destino}/.${bin}.tmp`)} && mv -f ${shQuote(`${destino}/.${bin}.tmp`)} ${shQuote(`${destino}/${bin}`)}`;
+  });
+  return `mkdir -p ${shQuote(destino)} && ${partes.join(' && ')}`;
+}
+
+/* Botones remotos listos para lanzar: resuelve el binario de cada `cargo run` (leyendo el Cargo.toml
+ * de la réplica local), publica los binarios en la 89 y reescribe el botón para ejecutarlos desde
+ * `~/taller/_bin`. Lo que no es `cargo run` (`npm`, binarios directos, `cloudflared`) queda intacto.
+ * Devuelve los botones en el MISMO orden: los consumidores los cruzaban con los puertos. */
+export async function prepararBinarios({ dirProyecto, rutas, id, botones, leerToml, ssh }) {
+  const resueltos = botones.map((boton) => {
+    if (!cargoInterno(boton)) return null;
+    const n = nombreBinario(boton, { dirProyecto, leerToml });
+    return n ? { ...n, argv: boton } : null;
+  });
+  const bins = [...new Set(resueltos.filter(Boolean).map((r) => r.bin))];
+  if (bins.length) {
+    const r = await ssh(comandoPublicarBinarios(rutas, id, bins));
+    // [por que] Sin binario publicado el botón original seguiría siendo válido, pero volvería a
+    // fijar el exe en el target: el fallo se dice, no se degrada en silencio.
+    if (!r.ok) return { ok: false, error: `no se pudo copiar el binario a ~/taller/_bin (${r.error})` };
+  }
+  const nuevos = botones.map((boton, i) => {
+    const r = resueltos[i];
+    if (!r) return boton;
+    return reescribirLanzamiento(boton, rutaBinRemota(id, r.bin)) ?? boton;
+  });
+  return { ok: true, botones: nuevos };
+}
+
+// Verifica que un botón `cargo run` (suelto o dentro de `sh -c`) es reescribible.
+export const esBotonReescribible = (boton) => cargoInterno(boton) !== null;
 
 const argvConCandado = (config, argv) => (argv[0] === 'cargo' ? [config.lockWrapper, ...argv] : argv);
 
