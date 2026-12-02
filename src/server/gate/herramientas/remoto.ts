@@ -39,7 +39,10 @@ const TIMEOUT_SONDA_MS = 30_000;
 const TIMEOUT_ANALISIS_MS = 180_000;
 /* Compilar en la 89: `npm ci` completo (con devDependencies) cuando cambia el lock y
  * luego tsc/esbuild. Es lo caro del runtime, pero solo ocurre si cambian sus fuentes. */
-const TIMEOUT_COMPILA_MS = 300_000;
+/* [por que 570 s] Con el candado de F4 la compilación puede esperar hasta `ESPERA_CANDADO_S`
+ * (300 s) antes de empezar: los 300 s de antes se agotaban en la cola y el fallo parecía de npm.
+ * 570 s queda por debajo del `AbortSignal` del CLI (600 s), así que el que corta siempre dice por qué. */
+const TIMEOUT_COMPILA_MS = 570_000;
 /* El doctor no analiza el arbol: resuelve el runtime y mira la evidencia de
  * release. Lo que tarda es el viaje, no el trabajo. */
 const TIMEOUT_DOCTOR_MS = 60_000;
@@ -182,6 +185,7 @@ async function prepararRuntimeRemoto(
       huellaLock: huellaLock(join(local.base, 'package-lock.json')),
       marca,
       cli,
+      lockWrapper: cfg.lockWrapper ?? undefined,
     }),
     TIMEOUT_COMPILA_MS,
   );

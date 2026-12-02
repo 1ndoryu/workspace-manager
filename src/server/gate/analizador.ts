@@ -22,6 +22,8 @@
 import { join } from 'node:path';
 import { huellaArbol, huellaSinCambios } from './arbol/huella.js';
 import { compartirVuelo } from './vuelo.js';
+import { enCola } from './colaRemota.js';
+import { flushSirve, huellaGit, marcarFlush } from './flushReciente.js';
 import type { AnalisisSentinel, Proyecto } from '../../shared/types.js';
 import {
   analisisFresco,
@@ -46,7 +48,7 @@ import {
 } from './herramientas/ejecucion.js';
 import type { ResultadoSpawn } from './herramientas/ejecucion.js';
 import { correrSentinelRemoto, correrVarsenseRemoto, prepararReplica } from './herramientas/remoto.js';
-import { hostTaller, leerConfigRemota, modoAnalisis, rutaBaseRemota } from './herramientas/config.js';
+import { hostTaller, leerConfigRemota, modoAnalisis, rutaBaseRemota, rutaRemota } from './herramientas/config.js';
 import { enviarHead, mensaje } from './herramientas/ssh.js';
 import { PUERTO_GIT } from '../scanner/git.js';
 import type { ConfigRemota } from './herramientas/config.js';
@@ -164,6 +166,18 @@ async function analizarConModo(p: Proyecto, puerto: PuertoProcesos): Promise<Ana
   return hostTaller() === null ? { ...dato, aviso: AVISO_SIN_TALLER } : dato;
 }
 
+/* Deja la réplica al día saltando el flush si el autogate ya lo hizo hace segundos sobre el mismo
+ * árbol. Devuelve la ruta remota, igual que `prepararReplica`. [por que no es un helper de
+ * remoto.ts] Necesita la huella del árbol local, que es git del proyecto: eso es del analizador. */
+async function prepararReplicaSiHaceFalta(clave: string, rutaLocal: string, cfg: ConfigRemota): Promise<string> {
+  const huella = await huellaGit(rutaLocal);
+  const raiz = rutaRemota(cfg, clave);
+  if (flushSirve(clave, huella)) return raiz;
+  const r = await prepararReplica(clave, cfg);
+  marcarFlush(clave, huella);
+  return r;
+}
+
 /* [por que] S3.7: el taller analiza su réplica del proyecto. Antes se vacía la cola de
  * mutagen, así la réplica coincide con el árbol local. Un fallo remoto no lanza: queda
  * en 'error' con su motivo, y no se cachea (el siguiente análisis reintenta). */
@@ -175,18 +189,28 @@ async function analizarEnTaller(p: Proyecto): Promise<AnalisisSentinel> {
   } catch (err) {
     return datoError(clave, `análisis en el taller no arrancó: ${mensaje(err)}`);
   }
-  let raiz: string;
-  try {
-    raiz = await prepararReplica(clave, cfg);
-  } catch (err) {
-    return datoError(clave, `análisis en el taller (${cfg.host}) no arrancó: ${mensaje(err)}`);
-  }
-  const conVs = varsenseAplica(p.ruta);
-  const [[res, errorRes], [resVs, errorVs]] = await Promise.all([
-    intentar(() => correrSentinelRemoto(clave, cfg, p.ruta)),
-    intentar(() => (conVs ? correrVarsenseRemoto(clave, cfg, p.ruta) : Promise.resolve(null))),
-  ]);
-  return montarAnalisis(p, res, resVs, raiz, { sentinel: errorRes, varsense: errorVs });
+  /* [por que la cola va aquí y no en el llamador] Tres `Arranque gate` a la vez mandaban tres
+   * análisis a la 89; se turnaban en `cm-heavy` y el tercero llegaba al `fetch` del CLI pedido ya
+   * agotado. Turnarse antes de tocar ssh, con el nombre del proyecto, es lo que hace visible la
+   * espera en vez de perder el trabajo. `compartirVuelo` queda por fuera: dos peticiones del mismo
+   * proyecto comparten una única entrada en la cola.
+   * [por que el flush reciente salta el turno] El autogate del CLI sincroniza el mismo árbol unos
+   * segundos antes: volver a esperar plaza para hacer un `flush` que no tiene nada que copiar era
+   * una segunda espera de la misma tarea. */
+  return enCola(`análisis ${clave}`, async () => {
+    let raiz: string;
+    try {
+      raiz = await prepararReplicaSiHaceFalta(clave, p.ruta, cfg);
+    } catch (err) {
+      return datoError(clave, `análisis en el taller (${cfg.host}) no arrancó: ${mensaje(err)}`);
+    }
+    const conVs = varsenseAplica(p.ruta);
+    const [[res, errorRes], [resVs, errorVs]] = await Promise.all([
+      intentar(() => correrSentinelRemoto(clave, cfg, p.ruta)),
+      intentar(() => (conVs ? correrVarsenseRemoto(clave, cfg, p.ruta) : Promise.resolve(null))),
+    ]);
+    return montarAnalisis(p, res, resVs, raiz, { sentinel: errorRes, varsense: errorVs });
+  });
 }
 
 /* Analiza UN proyecto, con cache por frescura (sin spawn si esta fresco) y
@@ -278,21 +302,23 @@ export async function analizarDesdeHead(p: Proyecto, forzar = false): Promise<An
  * herramientas queda en el dato, sin lanzar. */
 async function correrDesdeHead(p: Proyecto): Promise<AnalisisSentinel> {
   const clave = p.clave;
-  let cfg: ConfigRemota;
-  let base: string;
-  try {
-    cfg = leerConfigRemota();
-    base = rutaBaseRemota(cfg, clave);
-    await enviarHead(cfg, p.ruta, base);
-  } catch (err) {
-    return datoError(clave, `export de HEAD en el taller no arrancó: ${mensaje(err)}`);
-  }
-  const conVs = varsenseAplica(p.ruta);
-  const [[res, errorRes], [resVs, errorVs]] = await Promise.all([
-    intentar(() => correrSentinelRemoto(clave, cfg, p.ruta, undefined, base)),
-    intentar(() => (conVs ? correrVarsenseRemoto(clave, cfg, p.ruta, undefined, base) : Promise.resolve(null))),
-  ]);
-  return montarAnalisis(p, res, resVs, base, { sentinel: errorRes, varsense: errorVs });
+  return enCola(`export de HEAD ${clave}`, async () => {
+    let cfg: ConfigRemota;
+    let base: string;
+    try {
+      cfg = leerConfigRemota();
+      base = rutaBaseRemota(cfg, clave);
+      await enviarHead(cfg, p.ruta, base);
+    } catch (err) {
+      return datoError(clave, `export de HEAD en el taller no arrancó: ${mensaje(err)}`);
+    }
+    const conVs = varsenseAplica(p.ruta);
+    const [[res, errorRes], [resVs, errorVs]] = await Promise.all([
+      intentar(() => correrSentinelRemoto(clave, cfg, p.ruta, undefined, base)),
+      intentar(() => (conVs ? correrVarsenseRemoto(clave, cfg, p.ruta, undefined, base) : Promise.resolve(null))),
+    ]);
+    return montarAnalisis(p, res, resVs, base, { sentinel: errorRes, varsense: errorVs });
+  });
 }
 
 /* Barrido serial del workspace: analiza solo los elegibles UNO POR UNO

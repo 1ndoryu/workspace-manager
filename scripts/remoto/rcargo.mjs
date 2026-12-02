@@ -257,7 +257,7 @@ function leerCargoToml(cwd) {
 // misma genera (`.quality-tools`, `out`, `dist-server`): la 89 provisiona la herramienta y el portátil le
 // pisa el resultado con su copia vieja segundos después. Se recrea solo si la lista difiere de verdad.
 // `rutas` es opcional: el gate solo necesita la réplica, no el directorio de build por rama.
-export function asegurarSesion({ config, proyecto, rutaLocal, rutas = null, dryRun = false, cwd = rutaLocal }) {
+export function asegurarSesion({ config, proyecto, rutaLocal, rutas = null, dryRun = false, cwd = rutaLocal, alSincronizar = null }) {
   const mutagen = config.sync?.binario || 'mutagen';
   const sesion = nombreSesion(proyecto);
   // [14AA-1] `sync list` sale con 1 si no existe la sesión (stderr); ese 1 no es un fallo, es la señal de crearla.
@@ -278,7 +278,11 @@ export function asegurarSesion({ config, proyecto, rutaLocal, rutas = null, dryR
     if (correr(mutagen, argsCrearSesion(config, proyecto, rutaLocal), { dryRun, cwd }).status !== 0) return 1;
   }
   // [por que] Un flush sano tarda segundos; 5 min cubre un árbol grande sin dejar colgado el gate.
-  return correr(mutagen, ['sync', 'flush', sesion], { dryRun, cwd, timeoutMs: FLUSH_TIMEOUT_MS }).status === 0 ? 0 : 1;
+  const flush = correr(mutagen, ['sync', 'flush', sesion], { dryRun, cwd, timeoutMs: FLUSH_TIMEOUT_MS });
+  // `alSincronizar` avisa de que la réplica quedó al día: quien lo pasa (el gate) deja la marca que
+  // evita que el backend repita el mismo flush segundos después (plan 02CA-1/F4).
+  if (flush.status === 0 && alSincronizar) alSincronizar();
+  return flush.status === 0 ? 0 : 1;
 }
 
 // [por que] Mutagen corre en el laptop (Windows). Si rcargo se lanza desde la propia 89, el árbol

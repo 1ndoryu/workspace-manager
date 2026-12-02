@@ -236,7 +236,7 @@ test('comandoMarcasRepos: cita el contenido para que no ejecute nada', () => {
 /* [por que] El puerto falso prueba el flujo sin VPS ni sesión de Mutagen: prepararReplica
  * debe vaciar la cola con la clave y el cfg, una sola vez, y devolver la ruta de la réplica. */
 test('prepararReplica: vacía la cola por el puerto y devuelve la ruta de la réplica', async () => {
-  const cfg: ConfigRemota = { host: 'taller-ejemplo', dirRemotoBase: '/srv/taller-ejemplo', nodeRemoto: '/usr/bin/node', mutagen: 'mutagen', tmpAudit: '/tmp/wm-audit' };
+  const cfg: ConfigRemota = { host: 'taller-ejemplo', dirRemotoBase: '/srv/taller-ejemplo', nodeRemoto: '/usr/bin/node', mutagen: 'mutagen', lockWrapper: null, tmpAudit: '/tmp/wm-audit' };
   const llamadas: Array<{ clave: string; cfg: ConfigRemota }> = [];
   const falso: PuertoRemoto = {
     ssh: async () => ({ stdout: '', fallo: null }),

@@ -24,6 +24,9 @@ export interface ConfigRemota {
   dirRemotoBase: string;
   nodeRemoto: string;
   mutagen: string;
+  /* Wrapper de carga pesada de la 89 (`cm-heavy`). null si taller.json no lo declara: la
+   * compilación del runtime va sin candado, como iba antes de F4. */
+  lockWrapper: string | null;
   /* Carpeta temporal de la 89 donde la auditoría deja el árbol de cada gestor. */
   tmpAudit: string;
 }
@@ -40,6 +43,7 @@ export function configRemotaDe(t: {
   host?: unknown;
   dirRemotoBase?: unknown;
   nodeRemoto?: unknown;
+  lockWrapper?: unknown;
   sync?: { binario?: unknown };
 }, tmpAudit: string = TMP_AUDIT_DEFECTO): ConfigRemota {
   const { host, dirRemotoBase, nodeRemoto } = t;
@@ -49,7 +53,14 @@ export function configRemotaDe(t: {
   }
   if (!RUTA_ABSOLUTA_SEGURA.test(dirRemotoBase)) throw new Error(`taller.json: dirRemotoBase '${dirRemotoBase}' debe ser una ruta absoluta simple`);
   if (!RUTA_ABSOLUTA_SEGURA.test(nodeRemoto)) throw new Error(`taller.json: nodeRemoto '${nodeRemoto}' debe ser una ruta absoluta simple`);
-  return { host, dirRemotoBase, nodeRemoto, mutagen, tmpAudit };
+  /* [por que no es obligatorio] Un taller.json de antes de F4 no trae el wrapper y tiene que
+   * seguir funcionando; si viene, va a una línea de comandos del shell de la 89, así que se valida
+   * como un nombre de orden simple (sin rutas ni separadores). */
+  const lockWrapper = t.lockWrapper === undefined ? null : t.lockWrapper;
+  if (lockWrapper !== null && (typeof lockWrapper !== 'string' || !/^[A-Za-z0-9._-]+$/.test(lockWrapper))) {
+    throw new Error(`taller.json: lockWrapper '${String(lockWrapper)}' debe ser un nombre de comando simple`);
+  }
+  return { host, dirRemotoBase, nodeRemoto, mutagen, lockWrapper, tmpAudit };
 }
 
 /* El entorno se lee aquí, al componer la configuración, no al cargar el módulo. */
@@ -166,6 +177,11 @@ export function modoAnalisisEn(
   hayTaller = true,
 ): ModoAnalisis {
   const entrada = registro.proyectos?.find((x) => x.id === clave);
+  /* [por que el alias viejo] El registro privado marcaba `analisisEn` con el nombre de la máquina,
+   * no con su papel. Sin aceptarlo, un proyecto así caía al defecto sin avisar, y el modo decía
+   * «taller» solo por suerte (hay taller configurado). Se acepta como deprecado: el modo describe
+   * el papel (`taller`), no un host concreto. */
+  if (entrada?.analisisEn === 'dev89') return 'taller'; // privacidad:ignorar
   if (entrada?.analisisEn === 'local' || entrada?.analisisEn === 'taller') return entrada.analisisEn;
   return hayTaller ? 'taller' : 'local';
 }

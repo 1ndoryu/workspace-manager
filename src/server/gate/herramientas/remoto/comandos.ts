@@ -71,6 +71,12 @@ export function comandoCompilar(a: {
   huellaLock: string;
   marca: string;
   cli: string;
+  /* Wrapper de carga pesada de la 89 (`cm-heavy`). Sin él, la compilación del runtime
+   * corre en paralelo con los builds de los agentes y les quita RAM. */
+  lockWrapper?: string;
+  /* Segundos que se espera el candado. Acotado a propósito: el `fetch` del CLI vence a
+   * los 600 s y una espera de 900 s haría que el cliente abortara con el build en marcha. */
+  esperaCandadoS?: number;
 }): string {
   const log = comillas(`${a.base}/.build.log`);
   const lockMarca = comillas(`${a.base}/.lock-sha`);
@@ -93,7 +99,28 @@ export function comandoCompilar(a: {
     `|| { tail -n 20 ${log} >&2; exit 4; }`;
   const salida = `test -f ${comillas(a.cli)} || { echo 'compilación sin salida' >&2; exit 5; }`;
   const marca = `printf '%s' ${comillas(a.huella)} > ${comillas(a.marca)}`;
-  return [`: > ${log}`, instalar, compilar, salida, marca, 'echo ok'].join('; ');
+  const pasos = [`: > ${log}`, instalar, compilar, salida, marca, 'echo ok'].join('; ');
+  return conCandado(pasos, a);
+}
+
+/* Segundos de espera del candado por defecto. [por que 300 y no los 900 de `cm-heavy`] El
+ * `fetch` del CLI vence a los 600 s y su `AbortSignal` no cancela el ssh remoto: con 900 s de
+ * espera, el cliente se rendiría y el build seguiría ocupando la 89 sin nadie leyendo su
+ * resultado. 300 de espera dejan 270 s de compilación real dentro de esos 600 s. */
+export const ESPERA_CANDADO_S = 300;
+
+/* Envuelve la compilación del runtime en el candado de carga pesada de la 89. [por que] El
+ * `npm ci` + `tsc` del runtime corría a la vez que los builds de los agentes: sin candado se
+ * sumaban a la RAM y a la cola. `bash -c` hace falta porque el candado ejecuta UN comando y
+ * aquí hay una secuencia; el texto interior va citado entero para que lo expanda ese bash (es
+ * quien tiene el `PATH` del shell de ssh) y no el de fuera. */
+function conCandado(
+  orden: string,
+  a: { lockWrapper?: string; esperaCandadoS?: number },
+): string {
+  if (!a.lockWrapper) return orden;
+  const espera = Math.max(1, Math.min(ESPERA_CANDADO_S * 2, Math.floor(a.esperaCandadoS ?? ESPERA_CANDADO_S) || ESPERA_CANDADO_S));
+  return `CM_HEAVY_ESPERA=${espera} ${a.lockWrapper} bash -c ${comillas(orden)}`;
 }
 
 /* Huella del package-lock: identifica el juego de dependencias. [por que] La versión
