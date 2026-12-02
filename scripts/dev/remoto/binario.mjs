@@ -145,5 +145,8 @@ export function reescribirLanzamiento(argv, rutaBin) {
   const { pares, resto } = separarEnv(argv);
   const cola = colaCargoRun(resto.slice(2));
   if (!cola.ok) return null;
-  return [...pares, rutaBin, ...cola.args];
+  // [por que] Cada pieza se entrecomilla después para el shell. `'K=V'` suelto no es una asignación
+  // (bash responde «No such file or directory» y el servicio arranca sin esa variable); con `env`
+  // delante, `env 'K=V' bin` sí la aplica. Sin pares se sigue lanzando el binario a secas.
+  return [...(pares.length ? ['env'] : []), ...pares, rutaBin, ...cola.args];
 }

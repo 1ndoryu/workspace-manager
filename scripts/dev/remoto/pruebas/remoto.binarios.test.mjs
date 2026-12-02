@@ -19,19 +19,24 @@ test('cargo run --bin glory-backend se lanza desde ~/taller/_bin', () => {
   const argv = ['cargo', 'run', '--bin', 'glory-backend'];
   const { bin } = nombreBinario(argv, { dirProyecto: PROYECTO, leerToml: lector({}) });
   assert.equal(bin, 'glory-backend');
-  assert.deepEqual(
-    reescribirLanzamiento(argv, rutaBinRemota('pulse', bin)),
-    ['$HOME/taller/_bin/'pulse'/glory-backend', ],
-  );
+  assert.deepEqual(reescribirLanzamiento(argv, rutaBinRemota('pulse', bin)), [rutaBinRemota('pulse', bin)]);
 });
 
-test('env K=V del botón se conserva delante del binario', () => {
+test('env K=V del botón se conserva delante del binario, con su `env`', () => {
   const argv = ['env', 'BDP_BASE_URL=http://127.0.0.1:8071', 'PUBLIC_BASE_URL=https://mn-dev.wandori.us/rust', 'cargo', 'run', '--bin', 'glory-backend'];
+  // [por que] Cada pieza se entrecomilla al pasarla al shell: un `'K=V'` suelto no es asignación.
   assert.deepEqual(reescribirLanzamiento(argv, '/b/glory-backend'), [
+    'env',
     'BDP_BASE_URL=http://127.0.0.1:8071',
     'PUBLIC_BASE_URL=https://mn-dev.wandori.us/rust',
     '/b/glory-backend',
   ]);
+});
+
+test('sin env, el binario conserva la asignación suelta en un `env`', () => {
+  // El botón de build de un proyecto Rust es `env STATIC_DIR=frontend/dist cargo run --bin x`.
+  const argv = ['env', 'STATIC_DIR=frontend/dist', 'cargo', 'run', '--bin', 'wandorius'];
+  assert.deepEqual(reescribirLanzamiento(argv, '/b/wandorius'), ['env', 'STATIC_DIR=frontend/dist', '/b/wandorius']);
 });
 
 test('--manifest-path resuelve el nombre desde ese Cargo.toml', () => {
@@ -103,7 +108,7 @@ test('el boton real de glory-pulse se reescribe con el binario de su [[bin]]', (
 
 test('la copia es atómica y va a una carpeta por proyecto', () => {
   const cmd = comandoPublicarBinarios({ target: '/var/tmp/glory-target/pulse_main' }, 'pulse', ['glory-backend']);
-  assert.match(cmd, /mkdir -p '\$HOME\/taller\/_bin\/'pulse'/);
+  assert.match(cmd, /mkdir -p '\$HOME\/taller\/_bin\/pulse'/);
   assert.match(cmd, /cp '\/var\/tmp\/glory-target\/pulse_main\/debug\/glory-backend' '\$HOME\/taller\/_bin\/pulse\/\.glory-backend\.tmp'/);
   assert.match(cmd, /mv -f .*\.glory-backend\.tmp' '\$HOME\/taller\/_bin\/pulse\/glory-backend'/);
 });
