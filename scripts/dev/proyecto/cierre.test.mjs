@@ -267,3 +267,31 @@ test('sello: vale solo sobre el mismo árbol; un cambio posterior lo invalida', 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('sello: sigue vigente tras actualizar roadmap/completados y hacer git commit del mismo código', () => {
+  const { dir, git } = repoSellado();
+  const id = 'p-post-commit';
+  try {
+    git('init', '--quiet');
+    git('config', 'user.email', 't@t');
+    git('config', 'user.name', 't');
+    writeFileSync(join(dir, '.gitignore'), 'data/\n');
+    writeFileSync(join(dir, 'app.js'), 'export const v = 1;\n');
+    git('add', '.gitignore', 'app.js');
+    git('commit', '--quiet', '-m', 'base');
+
+    // Se edita código y se sella ANTES de editar docs y commitear.
+    writeFileSync(join(dir, 'app.js'), 'export const v = 2;\n');
+    const ruta = rutaSello(id, null, dir);
+    mkdirSync(join(dir, 'data', 'gate-cierre'), { recursive: true });
+    writeFileSync(ruta, JSON.stringify({ clave: id, tarea: null, selladoEn: 'ahora', huella: huellaArbolCli(dir), baseCreadaEn: null }));
+
+    // Docs + commit no invalidan el sello.
+    writeFileSync(join(dir, 'roadmap.md'), '# vacío\n');
+    git('add', 'app.js', 'roadmap.md');
+    git('commit', '--quiet', '-m', 'cierra cambio');
+    assert.equal(comprobarSello(id, { comandos: { gate: 'npm test' } }, dir, undefined, dir).ok, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

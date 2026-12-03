@@ -16,7 +16,7 @@ import { URL_API } from '../../shared/puertos.mjs';
 import { emergenciaLocal } from '../../shared/vps.mjs';
 import { RAIZ, CLAVES_COMANDOS, leerComandos, ordenAutogate, leerEntrada, parsearArgsGate } from './gate/comun.mjs';
 import {
-  rutaSnapshot, estadoGit, avisosBase, rutaBaseCierre, huellaArbolCli, rutaSello,
+  rutaSnapshot, estadoGit, avisosBase, rutaBaseCierre, esSoloDoc, huellaArbolCli, rutaSello,
   escribirSelloCierre, borrarSelloCierre, leerSello,
 } from './gate/sellos.mjs';
 import {
@@ -25,7 +25,7 @@ import {
 
 export {
   RAIZ, CLAVES_COMANDOS, parsearArgsGate, ordenAutogate, rutaSnapshot, estadoGit, avisosBase,
-  rutaBaseCierre, huellaArbolCli, rutaSello, escribirSelloCierre, borrarSelloCierre, leerSello,
+  rutaBaseCierre, esSoloDoc, huellaArbolCli, rutaSello, escribirSelloCierre, borrarSelloCierre, leerSello,
   leerComandos, leerEntrada, decidirAutogate, correrAutogate, lineasAutogate, colaSalida,
   ordenSubmodulosReplica, asegurarSubmodulosReplica,
 };

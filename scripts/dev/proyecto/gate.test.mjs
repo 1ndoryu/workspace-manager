@@ -232,3 +232,39 @@ test('huellaArbolCli cambia cuando cambia un archivo y falla fuera de un repo', 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/* [por que 03CA-1] Pasar el gate, actualizar `roadmap.md` / `Agente/completados/` y hacer
+ * `git commit` no cambia el código: si la huella cambiase con `HEAD` o con `.md`, el cierre
+ * obligaría a repetir el gate entero dos veces por cada tarea. */
+test('huellaArbolCli sobrevive a git commit y a cambios solo en docs/Agente, pero detecta cambios de código', () => {
+  const dir = mkTemp();
+  try {
+    gitEn(dir, 'init', '--quiet');
+    gitEn(dir, 'config', 'user.email', 't@t');
+    gitEn(dir, 'config', 'user.name', 't');
+    writeFileSync(join(dir, 'src.js'), 'export const x = 1;\n');
+    gitEn(dir, 'add', 'src.js');
+    gitEn(dir, 'commit', '--quiet', '-m', 'base');
+
+    writeFileSync(join(dir, 'src.js'), 'export const x = 2;\n');
+    const antesCommit = huellaArbolCli(dir);
+    assert.ok(antesCommit);
+
+    // Actualizar docs del protocolo no altera la huella de código.
+    writeFileSync(join(dir, 'roadmap.md'), '# Roadmap\n');
+    mkdirSync(join(dir, 'Agente', 'completados'), { recursive: true });
+    writeFileSync(join(dir, 'Agente', 'completados', 'tareas-2026-12-03.md'), '- cerrada\n');
+    assert.equal(huellaArbolCli(dir), antesCommit);
+
+    // Hacer `git commit` de esos mismos cambios mantiene la huella exacta.
+    gitEn(dir, 'add', 'src.js', 'roadmap.md', 'Agente/completados/tareas-2026-12-03.md');
+    gitEn(dir, 'commit', '--quiet', '-m', 'cierra tarea');
+    assert.equal(huellaArbolCli(dir), antesCommit);
+
+    // Pero cualquier cambio posterior en código sí la invalida.
+    writeFileSync(join(dir, 'src.js'), 'export const x = 3;\n');
+    assert.notEqual(huellaArbolCli(dir), antesCommit);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

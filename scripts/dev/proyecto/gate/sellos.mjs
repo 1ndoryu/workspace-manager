@@ -72,36 +72,94 @@ export function rutaBaseCierre(clave, tarea, raiz = RAIZ) {
   return { ruta: general, deTarea: false };
 }
 
-/* Huella del árbol de trabajo, calculada en el CLI para el sello de cierre. [por que] El sello
- * tiene que describir el árbol que el gate vio en verde; `cierre.mjs` lo recomputa con esta misma
- * función, así que no depende de conversar con el backend. Misma idea que la huella del servidor
- * (HEAD + archivos cambiados y sin seguimiento, por tamaño y mtime): no ve los ignorados por git,
- * igual que Sentinel. null si git falla o hay demasiados cambios: entonces no hay sello fiable. */
+/* Huella del árbol de CÓDIGO (inmune a `git commit` y a cambios en `roadmap.md`/`Agente/**`/`*.md`).
+ * [por que] Antes hasheaba `HEAD` y todos los archivos: pasar `gate --cierre`, actualizar docs y
+ * hacer `git commit` cambiaba `HEAD` y forzaba repetir el gate completo una segunda vez. Con blobs
+ * de Git (`ls-tree` + `hash-object`), el mismo código antes y después del commit da la misma huella
+ * exacta, mientras cualquier edición, alta o borrado de código la invalida al instante. */
+const LIMITE_SUCIOS = 5000;
+const LOTE_HASH = 200;
+
+/* Documentación del protocolo que se actualiza al cerrar: no cambia código ni puede romper tests. */
+export function esSoloDoc(rel) {
+  const normal = rel.replace(/\\/g, '/');
+  return normal === 'roadmap.md' || normal.startsWith('Agente/') || normal.endsWith('.md');
+}
+
+function gitEn(ruta, args) {
+  return execFileSync(BIN_GIT, ['-C', ruta, ...args], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 30_000,
+  });
+}
+
+/* Mapa `ruta -> sha-de-blob` del código en HEAD (sin docs). `conHead: false` si aún no hay commits. */
+function mapaBaseHead(ruta) {
+  const mapa = new Map();
+  let crudo;
+  try {
+    crudo = gitEn(ruta, ['ls-tree', '-r', '-z', 'HEAD']);
+  } catch {
+    return { mapa, conHead: false };
+  }
+  for (const entrada of crudo.split('\0')) {
+    const tab = entrada.indexOf('\t');
+    if (tab < 0) continue;
+    const rel = entrada.slice(tab + 1);
+    if (esSoloDoc(rel)) continue;
+    const sha = entrada.slice(0, tab).split(' ')[2];
+    if (sha) mapa.set(rel, sha);
+  }
+  return { mapa, conHead: true };
+}
+
+/* Blob SHA exacto de Git para cada archivo en disco (aplica la misma normalización CRLF que `git commit`). */
+function hashearEnDisco(ruta, rutas) {
+  const hashes = new Map();
+  for (let i = 0; i < rutas.length; i += LOTE_HASH) {
+    const lote = rutas.slice(i, i + LOTE_HASH);
+    const salida = gitEn(ruta, ['hash-object', '--', ...lote]).trim().split(/\r?\n/);
+    for (let j = 0; j < lote.length; j += 1) {
+      if (salida[j]) hashes.set(lote[j], salida[j]);
+    }
+  }
+  return hashes;
+}
+
+/* Firma para una ruta sucia que es directorio (p. ej. submódulo): su HEAD actual si es repo Git. */
+function firmaDirectorio(ruta, rel) {
+  try {
+    return `sub:${gitEn(join(ruta, rel), ['rev-parse', 'HEAD']).trim()}`;
+  } catch {
+    return 'sub:dir';
+  }
+}
+
 export function huellaArbolCli(ruta) {
   try {
-    const leer = (args) => execFileSync(BIN_GIT, ['-C', ruta, ...args], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 30_000,
-    });
-    const head = leer(['rev-parse', 'HEAD']).trim();
-    const archivos = [
-      ...leer(['diff', '--name-only', 'HEAD', '-z']).split('\0'),
-      ...leer(['ls-files', '--others', '--exclude-standard', '-z']).split('\0'),
-    ].filter((x) => x !== '');
-    if (archivos.length > 5000) return null;
-    const h = createHash('sha1');
-    h.update(head);
-    for (const rel of archivos.sort()) {
-      let firma = `${rel}:borrado`;
-      try {
-        const s = statSync(join(ruta, rel));
-        firma = `${rel}:${s.size}:${Math.trunc(s.mtimeMs)}`;
-      } catch {
-        /* Borrado: la firma de arriba ya lo dice. */
+    if (gitEn(ruta, ['rev-parse', '--is-inside-work-tree']).trim() !== 'true') return null;
+    const { mapa, conHead } = mapaBaseHead(ruta);
+    const modificados = conHead
+      ? gitEn(ruta, ['diff', '--name-only', 'HEAD', '-z']).split('\0')
+      : gitEn(ruta, ['ls-files', '--cached', '-z']).split('\0');
+    const untracked = gitEn(ruta, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0');
+    const sucios = new Set([...modificados, ...untracked].filter((x) => x !== '' && !esSoloDoc(x)));
+    if (sucios.size > LIMITE_SUCIOS) return null;
+    const ficheros = [];
+    for (const rel of sucios) {
+      const abs = join(ruta, rel);
+      if (!existsSync(abs)) {
+        mapa.delete(rel);
+      } else if (statSync(abs).isDirectory()) {
+        mapa.set(rel, firmaDirectorio(ruta, rel));
+      } else {
+        ficheros.push(rel);
       }
-      h.update(`\n${firma}`);
     }
+    for (const [rel, sha] of hashearEnDisco(ruta, ficheros)) mapa.set(rel, sha);
+    const h = createHash('sha1');
+    for (const rel of [...mapa.keys()].sort()) h.update(`${rel}:${mapa.get(rel)}\n`);
     return h.digest('hex');
   } catch {
     return null;
