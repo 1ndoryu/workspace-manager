@@ -10,7 +10,7 @@
  * viven en `gate/sellos.mjs`, el autogate en `gate/autogate.mjs` y lo compartido en `gate/comun.mjs`.
  * Aquí queda el mando, que reexporta lo que ya importaban cierre.mjs y los tests. */
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { cabeceraAutorizacion } from '../token.mjs';
 import { URL_API } from '../../shared/puertos.mjs';
 import { emergenciaLocal } from '../../shared/vps.mjs';
@@ -96,7 +96,10 @@ export async function gate(argv) {
       if (a.estado === 'error') throw new Error(`el análisis falló: ${a.error ?? 'sin detalle'}`);
       const ruta = rutaSnapshot(p.id, RAIZ, p.tarea);
       const entrada = leerEntrada(p.id);
-      const git = entrada?.ruta ? estadoGit(entrada.ruta) : null;
+      // [por que resolve(RAIZ, ...)] `entrada.ruta` es relativa a `workspace-manager/` (p. ej. `.` o
+      // `../replica-sonido`); sin resolver contra `RAIZ`, invocar `Arranque` desde otro cwd fallaba.
+      const rutaProyecto = entrada?.ruta ? resolve(RAIZ, entrada.ruta) : null;
+      const git = rutaProyecto ? estadoGit(rutaProyecto) : null;
       mkdirSync(dirname(ruta), { recursive: true });
       writeFileSync(ruta, `${JSON.stringify({
         clave: p.id,
@@ -122,7 +125,8 @@ export async function gate(argv) {
     }
     const base = JSON.parse(readFileSync(elegida.ruta, 'utf8'));
     const entrada = leerEntrada(p.id);
-    const avisos = avisosBase(base, entrada?.ruta ? estadoGit(entrada.ruta) : null);
+    const rutaProyecto = entrada?.ruta ? resolve(RAIZ, entrada.ruta) : null;
+    const avisos = avisosBase(base, rutaProyecto ? estadoGit(rutaProyecto) : null);
     for (const a of avisos.leves) console.error(`gate ${p.id} --cierre: aviso: ${a}`);
     if (avisos.graves.length) {
       for (const a of avisos.graves) console.error(`gate ${p.id} --cierre: ${a}`);
@@ -151,7 +155,7 @@ export async function gate(argv) {
      * este árbol. `cierre.mjs` lo exige cuando el proyecto declara `comandos.gate`: sin sello, un
      * `Arranque cierre` podía dar por buena una tarea que nunca pasó el gate. */
     const verde = r.nuevos.length === 0 && tocados.length === 0 && auto.estado !== 'fallo' && auto.estado !== 'error';
-    if (verde) escribirSelloCierre(p.id, p.tarea, base, entrada?.ruta ?? null);
+    if (verde) escribirSelloCierre(p.id, p.tarea, base, rutaProyecto);
     else borrarSelloCierre(p.id, p.tarea);
     // La base de una tarea cerrada en verde ya no sirve para nada: se borra para no confundir al siguiente.
     if (verde && p.tarea) rmSync(elegida.ruta, { force: true });
