@@ -16,6 +16,10 @@ export interface ResultadoComparacion {
    * [por que] El cierre solo miraba lo nuevo, así que tocar un archivo con deuda vieja
    * pasaba en verde: «arreglé esto» con tres hallazgos heredados en el mismo fichero. */
   enArchivosTocados: HallazgoSentinel[];
+  /* Hallazgos actuales que se aparearon con uno de la base: siguen ahí y no son de este cambio.
+   * [por que] `enArchivosTocados` salía de la base, y la base no sabe lo que ya está arreglado:
+   * un hallazgo de la línea base corregido dentro de la tarea seguía bloqueando el cierre. */
+  preexistentes: HallazgoSentinel[];
 }
 
 /* Archivos tocados por el cambio: cambiados frente a la base de la tarea (o HEAD) más los
@@ -91,6 +95,9 @@ export function compararHallazgos(
   }
 
   const nuevos: HallazgoSentinel[] = [];
+  // El hallazgo actual que gasta cada entrada de la base: `marcarEnTocados` lo necesita para
+  // distinguir deuda viva (sigue reportándose) de un arreglo hecho dentro de la tarea.
+  const pareja = new Map<HallazgoSentinel, HallazgoSentinel>();
   for (const h of actuales) {
     const lista = pendientes.get(claveHallazgo(h)) ?? [];
     const mio = rango(h.severidad);
@@ -104,13 +111,17 @@ export function compararHallazgos(
         break;
       }
     }
-    if (elegido >= 0) lista.splice(elegido, 1);
-    else nuevos.push(h);
+    if (elegido >= 0) {
+      pareja.set(lista[elegido], h);
+      lista.splice(elegido, 1);
+    } else nuevos.push(h);
   }
 
   let resueltos = 0;
   for (const lista of pendientes.values()) resueltos += lista.length;
-  return { nuevos, resueltos, enArchivosTocados: [] };
+  // `preexistentes` cambia de identidad entre llamadas, así que no viaja en el resultado: se
+  // consume con `marcarEnTocados`. Los demás campos son los que se cruzan a la ruta.
+  return { nuevos, resueltos, enArchivosTocados: [], preexistentes: [...pareja.values()] };
 }
 
 /* Añade la deuda heredada que vive en los archivos tocados. [por que se hace aparte de
@@ -123,6 +134,11 @@ export function marcarEnTocados(
 ): ResultadoComparacion {
   if (tocados === null || tocados.size === 0) return resultado;
   const yaNuevos = new Set(resultado.nuevos.map(claveHallazgo));
-  const enArchivosTocados = base.filter((h) => tocados.has(h.archivo.replace(/\\/g, '/')) && !yaNuevos.has(claveHallazgo(h)));
+  // Una entrada de la base solo es deuda si el análisis de AHORA la sigue reportando. Si quedó
+  // sin pareja, el cambio la arregló: bloquear por ella convierte un arreglo en un no-verde.
+  const vivos = new Set(resultado.preexistentes.map(claveHallazgo));
+  const enArchivosTocados = base.filter(
+    (h) => tocados.has(h.archivo.replace(/\\/g, '/')) && vivos.has(claveHallazgo(h)) && !yaNuevos.has(claveHallazgo(h)),
+  );
   return { ...resultado, enArchivosTocados };
 }

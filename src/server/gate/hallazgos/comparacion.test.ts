@@ -153,6 +153,16 @@ test('marcarEnTocados no duplica lo que ya es nuevo', () => {
   assert.deepEqual(r.enArchivosTocados.map((x) => x.ruleId), ['regla-x']);
 });
 
+test('marcarEnTocados no bloquea por deuda ya arreglada dentro de la tarea', () => {
+  // Regresión: la base tenía dos hallazgos en `src/a.ts` y el cambio arregló uno. El que quedó
+  // arreglado no se reporta ahora, así que no es deuda viva: solo bloquea el que sigue ahí.
+  const arreglado = h({ archivo: 'src/a.ts', ruleId: 'arreglada' });
+  const pendiente = h({ archivo: 'src/a.ts', ruleId: 'viva' });
+  const r = marcarEnTocados(compararHallazgos([arreglado, pendiente], [pendiente]), [arreglado, pendiente], new Set(['src/a.ts']));
+  assert.deepEqual(r.enArchivosTocados.map((x) => x.ruleId), ['viva']);
+  assert.equal(r.resueltos, 1);
+});
+
 test('sin archivos tocados (o sin git) no se señala nada', () => {
   const base = [h({ archivo: 'src/a.ts' })];
   const comparado = compararHallazgos(base, base);
