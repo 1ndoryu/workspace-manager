@@ -4,10 +4,10 @@
  * en una salida fija y el exit code sirve de puerta. Cada comprobación devuelve
  * {nombre, ok, detalle, accion?, lineas?}; `omitida` cuenta como ok con motivo. */
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import net from 'node:net';
-import { RAIZ, formatearNuevos, huellaArbolCli, leerSello, pedir, rutaBaseCierre } from './gate.mjs';
+import { RAIZ, formatearNuevos, huellaArbolCli, leerSello, pedir, rutaBaseCierre, rutaSnapshot } from './gate.mjs';
 import { avisoTaller } from '../taller/taller-aviso.mjs';
 import { rutaConfigPrivada } from '../../shared/rutas.mjs';
 import { BIN_GIT } from '../../shared/binarios.mjs';
@@ -238,6 +238,14 @@ export async function comprobarGate(id, tarea = undefined, raiz = RAIZ) {
   }
 }
 
+/* Borra la línea base de la tarea cuando el cierre sale en verde. [por que aquí y no en
+ * `gate --cierre`] Ese gate tiene que seguir comparando contra la base cuando este cierre la pide
+ * justo después; borrándola al aprobar el gate, el cierre quedaba sin línea base y en rojo. */
+export function limpiarBaseTarea(id, tarea, raiz = RAIZ) {
+  if (!tarea) return;
+  rmSync(rutaSnapshot(id, raiz, tarea), { force: true });
+}
+
 /* Sello del autogate en verde [F5]. Un proyecto con `comandos.gate` tiene que haber pasado
  * `gate --cierre` sobre ESTE árbol: el cierre comprobaba los hallazgos pero no que el gate del
  * proyecto (sus tests, tsc, build) hubiera corrido, así que se cerraban tareas con el autogate
@@ -300,6 +308,7 @@ export async function cierre(argv, raiz = RAIZ) {
       for (const l of c.lineas ?? []) console.log(`      ${l}`);
     }
     const pendientes = checks.filter((c) => !c.ok).length;
+    if (pendientes === 0) limpiarBaseTarea(id, tarea, raiz);
     // [por que 14AA-5] El aviso del taller va antes del veredicto y no lo altera.
     await avisoTaller();
     console.log(pendientes === 0 ? `cierre ${id}: listo` : `cierre ${id}: NO listo (${pendientes} pendiente(s))`);

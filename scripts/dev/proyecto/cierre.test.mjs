@@ -2,13 +2,13 @@
  * ni del backend: roadmap, procesos y la clasificación de puertos protegidos. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import net from 'node:net';
 import { raizTemporales } from '../../shared/rutas.mjs';
-import { comprobarRoadmap, comprobarProcesos, comprobarSello, PUERTOS_PROTEGIDOS } from './cierre.mjs';
-import { huellaArbolCli, rutaSello } from './gate.mjs';
+import { comprobarRoadmap, comprobarProcesos, comprobarSello, limpiarBaseTarea, PUERTOS_PROTEGIDOS } from './cierre.mjs';
+import { huellaArbolCli, rutaSnapshot, rutaSello } from './gate.mjs';
 import { BIN_GIT } from '../../shared/binarios.mjs';
 
 /* [por que] AGENTS §0.2: los temporales van a la raíz de temporales, nunca a %TEMP%. */
@@ -220,6 +220,25 @@ function repoSellado() {
   const git = (...args) => execFileSync(BIN_GIT, ['-C', dir, ...args], { stdio: 'pipe', timeout: 20_000 });
   return { dir, git };
 }
+
+/* [por que] El gate borraba la base de la tarea al aprobar y  la volvía
+ * a pedir: el cierre salía en rojo con el sello ya escrito. La base se borra al cerrar, no al gate. */
+test('limpiarBaseTarea borra la de la tarea y deja la del proyecto', () => {
+  const dir = mkdtempSync(join(BASE_TMP, 'b-'));
+  try {
+    mkdirSync(join(dir, 'data', 'gate-inicio'), { recursive: true });
+    writeFileSync(rutaSnapshot('app', dir, 'T1'), '{}');
+    writeFileSync(rutaSnapshot('app', dir), '{}');
+    limpiarBaseTarea('app', 'T1', dir);
+    assert.equal(existsSync(rutaSnapshot('app', dir, 'T1')), false);
+    assert.equal(existsSync(rutaSnapshot('app', dir)), true);
+    // Sin tarea no se toca nada.
+    limpiarBaseTarea('app', undefined, dir);
+    assert.equal(existsSync(rutaSnapshot('app', dir)), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('sello: sin comandos.gate se omite', () => {
   const c = comprobarSello('p', { comandos: { gate: null } }, '/no/existe');

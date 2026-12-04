@@ -9,7 +9,7 @@
  * [por que el split 02CA-1] Pasaba de 500 líneas y la regla `limite-lineas` lo rechaza: los sellos
  * viven en `gate/sellos.mjs`, el autogate en `gate/autogate.mjs` y lo compartido en `gate/comun.mjs`.
  * Aquí queda el mando, que reexporta lo que ya importaban cierre.mjs y los tests. */
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { cabeceraAutorizacion } from '../token.mjs';
 import { URL_API } from '../../shared/puertos.mjs';
@@ -157,8 +157,9 @@ export async function gate(argv) {
     const verde = r.nuevos.length === 0 && tocados.length === 0 && auto.estado !== 'fallo' && auto.estado !== 'error';
     if (verde) escribirSelloCierre(p.id, p.tarea, base, rutaProyecto);
     else borrarSelloCierre(p.id, p.tarea);
-    // La base de una tarea cerrada en verde ya no sirve para nada: se borra para no confundir al siguiente.
-    if (verde && p.tarea) rmSync(elegida.ruta, { force: true });
+    // [por que no se borra aquí] `Arranque cierre --tarea` vuelve a comparar contra esta base
+    // (cierre.mjs). Borrarla al aprobar el gate dejaba el cierre sin línea base y en rojo, con el
+    // sello ya escrito. La base de la tarea se borra al final del cierre, cuando la tarea se cierra.
     return verde ? 0 : 1;
   } catch (e) {
     console.error(`gate ${p.id}: ${e?.message ?? e}`);
